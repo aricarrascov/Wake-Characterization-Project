@@ -1,0 +1,50 @@
+name: Build Agama Wheel for Streamlit Cloud
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & test Agama wheel in Debian Trixie (Python 3.12)
+        run: |
+          mkdir -p wheels
+          docker run --rm -v "$PWD:/work" python:3.12-slim-trixie bash -euo pipefail -c '
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential libgsl-dev libeigen3-dev pkg-config git ca-certificates
+
+            git clone --depth 1 https://github.com/GalacticDynamics-Oxford/Agama.git /tmp/Agama
+            # Avoid host-specific CPU instructions so the wheel runs on any x86_64 cloud node
+            sed -i "s/-march=native/-march=x86-64/g" /tmp/Agama/setup.py
+
+            pip install --no-cache-dir --upgrade pip setuptools wheel numpy
+            rm -f /work/wheels/agama-*.whl
+            pip wheel \
+              --no-build-isolation \
+              --no-deps \
+              --config-settings=--build-option=--yes \
+              -w /work/wheels \
+              /tmp/Agama
+
+            # Verify the built wheel imports cleanly
+            pip install --no-cache-dir --no-deps /work/wheels/agama-*.whl
+            python -c "import agama; print(\"Agama loaded OK:\", agama.__file__)"
+            chmod -R a+rX /work/wheels
+          '
+          ls -lh wheels/
+
+      - name: Commit wheel to repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add wheels/agama-*.whl
+          git commit -m "Add precompiled Agama wheel for Python 3.12 (Debian Trixie)"
+          git push
