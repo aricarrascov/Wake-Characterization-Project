@@ -336,10 +336,9 @@ def precompute_frames(
         buf = io.BytesIO()
         fig.savefig(
             buf,
-            format="jpeg",
-            dpi=90,
+            format="png",
+            dpi=150,
             facecolor=fig.get_facecolor(),
-            pil_kwargs={"quality": 82},
         )
         frames[idx] = buf.getvalue()
 
@@ -443,7 +442,7 @@ def render_harmonics_player(
     times_gyr,
     height: int = 620,
     default_fps: int = 18,
-    mime: str = "image/jpeg",
+    mime: str = "image/png",
 ):
     """Play precomputed JPEG/PNG frames on an HTML5 canvas with zero flicker."""
     if not frames_bytes:
