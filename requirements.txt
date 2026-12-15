@@ -5,4 +5,5 @@ matplotlib
 h5py
 pandas
 plotly
-agama
+setuptools
+wheel
