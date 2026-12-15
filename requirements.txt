@@ -1,0 +1,8 @@
+streamlit
+numpy
+scipy
+matplotlib
+h5py
+pandas
+plotly
+agama
