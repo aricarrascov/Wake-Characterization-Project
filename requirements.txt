@@ -5,5 +5,4 @@ matplotlib
 h5py
 pandas
 plotly
-setuptools
-wheel
+./wheels/agama-1.0-cp312-cp312-linux_x86_64.whl
