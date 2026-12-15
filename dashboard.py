@@ -26,6 +26,7 @@ def ensure_agama_installed() -> bool:
                 "--no-build-isolation",
                 "--no-deps",
                 "--no-cache-dir",
+                "--config-settings=--build-option=--yes",
                 "--target", AGAMA_TARGET,
                 "agama",
             ],

@@ -1,2 +1,4 @@
 build-essential
 libgsl-dev
+pkg-config
+libeigen3-dev
