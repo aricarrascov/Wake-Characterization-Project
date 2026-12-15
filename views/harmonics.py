@@ -484,7 +484,7 @@ with st.sidebar:
     c2.button("Pause", on_click=stop_playing, disabled=not st.session_state.playing, width="stretch")
     c3.button("Reset", on_click=reset_playback, width="stretch")
 
-    frame_delay = st.slider("Seconds per frame", 0.2, 2.0, 0.35, step=0.05)
+    frame_delay = st.slider("Seconds per frame", 0.2, 1.0, 0.35, step=0.05)
     snap_step = st.slider("Snapshot step", 1, 5, 1, step=1)
     lock_scale = st.checkbox("Lock color scale across time", value=True)
 
