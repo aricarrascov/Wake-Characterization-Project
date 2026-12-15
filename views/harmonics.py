@@ -7,6 +7,9 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import SymLogNorm
 import streamlit as st
 import io
+import base64
+import json
+import streamlit.components.v1 as components
 import agama
 from agama_BFEs import load_coef_from_h5, _materialize_to_shm_and_keep
 
@@ -427,6 +430,120 @@ def evaluate_snapshot(
     acc_mag = np.linalg.norm(acc_vec, axis=1).reshape(n_grid, n_grid).T
     log_acc = np.log10(np.where(acc_mag > 0, acc_mag, np.nan))
     return log_acc, den, mode_label, isolated_nonzero
+
+
+def render_harmonics_player(
+    frames_png: list[bytes],
+    times_gyr,
+    height: int = 620,
+    default_fps: int = 8,
+):
+    """Play precomputed PNG frames in the browser on an HTML5 canvas (zero flicker)."""
+    if not frames_png:
+        return
+
+    b64_frames = [
+        base64.b64encode(f.getvalue() if hasattr(f, "getvalue") else f).decode("ascii")
+        for f in frames_png
+    ]
+    time_labels = [f"{float(t):.2f}" for t in times_gyr]
+    fps_options = sorted({4, 8, 12, 20, int(default_fps)})
+    options_html = "".join(
+        f'<option value="{v}" {"selected" if v == int(default_fps) else ""}>{v} fps</option>'
+        for v in fps_options
+    )
+
+    html = f"""
+    <div style="background:#0e1117; color:#fafafa; font-family:sans-serif; padding:6px 4px;">
+      <div style="display:flex; align-items:center; gap:12px; margin-bottom:10px; flex-wrap:wrap;">
+        <button id="playBtn" style="background:#262730; color:white; border:1px solid #555;
+          border-radius:6px; padding:6px 14px; cursor:pointer; font-size:13px;">
+          ▶ Play
+        </button>
+        <input id="slider" type="range" min="0" max="{len(b64_frames) - 1}" value="0"
+          style="flex:1; min-width:180px; accent-color:#ff4b4b; cursor:pointer;" />
+        <span id="timeLabel" style="min-width:115px; font-size:13px; font-variant-numeric:tabular-nums;">
+          Time: {time_labels[0]} Gyr
+        </span>
+        <select id="fpsSelect" style="background:#262730; color:white; border:1px solid #555;
+          border-radius:6px; padding:5px 8px; font-size:13px;">
+          {options_html}
+        </select>
+      </div>
+      <canvas id="frameCanvas" style="max-width:100%; height:auto; display:block; margin:0 auto; background:#0e1117;"></canvas>
+    </div>
+    <script>
+      const frames = {json.dumps(b64_frames)};
+      const times = {json.dumps(time_labels)};
+      const canvas = document.getElementById("frameCanvas");
+      const ctx = canvas.getContext("2d");
+      const slider = document.getElementById("slider");
+      const playBtn = document.getElementById("playBtn");
+      const timeLabel = document.getElementById("timeLabel");
+      const fpsSelect = document.getElementById("fpsSelect");
+
+      let idx = 0;
+      let timer = null;
+
+      const imgs = frames.map((b64) => {{
+        const im = new Image();
+        im.src = "data:image/png;base64," + b64;
+        return im;
+      }});
+
+      function drawFrame(i) {{
+        idx = i;
+        slider.value = i;
+        timeLabel.textContent = "Time: " + times[i] + " Gyr";
+        const im = imgs[i];
+        const paint = () => {{
+          if (canvas.width !== im.naturalWidth || canvas.height !== im.naturalHeight) {{
+            canvas.width = im.naturalWidth;
+            canvas.height = im.naturalHeight;
+          }}
+          ctx.drawImage(im, 0, 0);
+        }};
+        if (im.complete && im.naturalWidth > 0) {{
+          paint();
+        }} else {{
+          im.onload = () => {{
+            if (idx === i) paint();
+          }};
+        }}
+      }}
+
+      function startPlay() {{
+        const ms = Math.round(1000 / Number(fpsSelect.value));
+        timer = setInterval(() => {{
+          drawFrame((idx + 1) % imgs.length);
+        }}, ms);
+        playBtn.textContent = "⏸ Pause";
+      }}
+
+      function stopPlay() {{
+        if (timer !== null) {{
+          clearInterval(timer);
+          timer = null;
+        }}
+        playBtn.textContent = "▶ Play";
+      }}
+
+      playBtn.addEventListener("click", () => (timer === null ? startPlay() : stopPlay()));
+      slider.addEventListener("input", (e) => {{
+        stopPlay();
+        drawFrame(Number(e.target.value));
+      }});
+      fpsSelect.addEventListener("change", () => {{
+        if (timer !== null) {{
+          stopPlay();
+          startPlay();
+        }}
+      }});
+
+      drawFrame(0);
+    </script>
+    """
+    components.html(html, height=height)
 
 
 @st.cache_data(show_spinner=False)
