@@ -334,7 +334,13 @@ def precompute_frames(
             txt.set_text(f"t = {time_gyr[idx]:.2f} Gyr")
 
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
+        fig.savefig(
+            buf,
+            format="jpeg",
+            dpi=90,
+            facecolor=fig.get_facecolor(),
+            pil_kwargs={"quality": 82},
+        )
         frames[idx] = buf.getvalue()
 
     plt.close(fig)
@@ -433,21 +439,22 @@ def evaluate_snapshot(
 
 
 def render_harmonics_player(
-    frames_png: list[bytes],
+    frames_bytes: list[bytes],
     times_gyr,
     height: int = 620,
-    default_fps: int = 8,
+    default_fps: int = 18,
+    mime: str = "image/jpeg",
 ):
-    """Play precomputed PNG frames in the browser on an HTML5 canvas (zero flicker)."""
-    if not frames_png:
+    """Play precomputed JPEG/PNG frames on an HTML5 canvas with zero flicker."""
+    if not frames_bytes:
         return
 
     b64_frames = [
         base64.b64encode(f.getvalue() if hasattr(f, "getvalue") else f).decode("ascii")
-        for f in frames_png
+        for f in frames_bytes
     ]
     time_labels = [f"{float(t):.2f}" for t in times_gyr]
-    fps_options = sorted({4, 8, 12, 20, int(default_fps)})
+    fps_options = sorted({8, 12, 18, 25, 35, int(default_fps)})
     options_html = "".join(
         f'<option value="{v}" {"selected" if v == int(default_fps) else ""}>{v} fps</option>'
         for v in fps_options
@@ -475,6 +482,7 @@ def render_harmonics_player(
     <script>
       const frames = {json.dumps(b64_frames)};
       const times = {json.dumps(time_labels)};
+      const mime = {json.dumps(mime)};
       const canvas = document.getElementById("frameCanvas");
       const ctx = canvas.getContext("2d");
       const slider = document.getElementById("slider");
@@ -483,11 +491,14 @@ def render_harmonics_player(
       const fpsSelect = document.getElementById("fpsSelect");
 
       let idx = 0;
-      let timer = null;
+      let playing = false;
+      let rafId = null;
+      let lastTick = 0;
 
       const imgs = frames.map((b64) => {{
         const im = new Image();
-        im.src = "data:image/png;base64," + b64;
+        im.src = "data:" + mime + ";base64," + b64;
+        im.decode().catch(() => {{}});
         return im;
       }});
 
@@ -512,32 +523,37 @@ def render_harmonics_player(
         }}
       }}
 
-      function startPlay() {{
-        const ms = Math.round(1000 / Number(fpsSelect.value));
-        timer = setInterval(() => {{
+      function step(ts) {{
+        if (!playing) return;
+        const interval = 1000 / Number(fpsSelect.value);
+        if (ts - lastTick >= interval) {{
+          lastTick = ts - ((ts - lastTick) % interval);
           drawFrame((idx + 1) % imgs.length);
-        }}, ms);
+        }}
+        rafId = requestAnimationFrame(step);
+      }}
+
+      function startPlay() {{
+        if (playing) return;
+        playing = true;
+        lastTick = performance.now();
         playBtn.textContent = "⏸ Pause";
+        rafId = requestAnimationFrame(step);
       }}
 
       function stopPlay() {{
-        if (timer !== null) {{
-          clearInterval(timer);
-          timer = null;
+        playing = false;
+        if (rafId !== null) {{
+          cancelAnimationFrame(rafId);
+          rafId = null;
         }}
         playBtn.textContent = "▶ Play";
       }}
 
-      playBtn.addEventListener("click", () => (timer === null ? startPlay() : stopPlay()));
+      playBtn.addEventListener("click", () => (playing ? stopPlay() : startPlay()));
       slider.addEventListener("input", (e) => {{
         stopPlay();
         drawFrame(Number(e.target.value));
-      }});
-      fpsSelect.addEventListener("change", () => {{
-        if (timer !== null) {{
-          stopPlay();
-          startPlay();
-        }}
       }});
 
       drawFrame(0);
