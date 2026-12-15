@@ -1,4 +1,2 @@
-build-essential
-libgsl-dev
-pkg-config
-libeigen3-dev
+libgsl28
+libgslcblas0
