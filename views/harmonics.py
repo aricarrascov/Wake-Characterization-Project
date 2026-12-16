@@ -263,7 +263,7 @@ def _init_amplitude_figure(
     log_y: bool,
     show_guide: bool,
 ):
-    fig, ax = plt.subplots(figsize=(11, 6), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(11, 4), constrained_layout=True)
 
     plot_series: dict[int, np.ndarray] = {}
     all_vals = []
