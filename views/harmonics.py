@@ -103,17 +103,30 @@ def density_colorbar_label(l_min: int, l_max: int) -> str:
     return rf"$\sum_{{l={l_min}}}^{{{l_max}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
 
 
-def amplitude_ylabel(quantity: str, normalize_by_l0: bool) -> str:
+def amplitude_ylabel(quantity: str, is_power: bool, normalize_by_l0: bool) -> str:
     if normalize_by_l0:
+        if is_power:
+            return {
+                "Density": r"$P_l(\rho)\;/\;P_0(\rho)$",
+                "Acceleration": r"$P_l(\mathbf{a})\;/\;P_0(\mathbf{a})$",
+                "Potential": r"$P_l(\Phi)\;/\;P_0(\Phi)$",
+            }[quantity]
         return {
-            "Density": r"$\mathrm{RMS}(\rho_l)\;/\;\mathrm{RMS}(\rho_0)$",
-            "Acceleration": r"$\mathrm{RMS}(|\mathbf{a}_l|)\;/\;\mathrm{RMS}(|\mathbf{a}_0|)$",
-            "Potential": r"$\mathrm{RMS}(\Phi_l)\;/\;\mathrm{RMS}(\Phi_0)$",
+            "Density": r"$\sqrt{P_l(\rho)\;/\;P_0(\rho)}$",
+            "Acceleration": r"$\sqrt{P_l(\mathbf{a})\;/\;P_0(\mathbf{a})}$",
+            "Potential": r"$\sqrt{P_l(\Phi)\;/\;P_0(\Phi)}$",
+        }[quantity]
+
+    if is_power:
+        return {
+            "Density": r"$P_l(\rho)$ $[M_\odot^2\,\mathrm{kpc}^{-6}]$",
+            "Acceleration": r"$P_l(\mathbf{a})$ $[(\mathrm{km/s})^4\,\mathrm{kpc}^{-2}]$",
+            "Potential": r"$P_l(\Phi)$ $[(\mathrm{km/s})^4]$",
         }[quantity]
     return {
-        "Density": r"$\mathrm{RMS}(\rho_l)$ $[M_\odot\,\mathrm{kpc}^{-3}]$",
-        "Acceleration": r"$\mathrm{RMS}(|\mathbf{a}_l|)$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$",
-        "Potential": r"$\mathrm{RMS}(\Phi_l)$ $[(\mathrm{km/s})^2]$",
+        "Density": r"$\sqrt{P_l(\rho)}$ $[M_\odot\,\mathrm{kpc}^{-3}]$",
+        "Acceleration": r"$\sqrt{P_l(\mathbf{a})}$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$",
+        "Potential": r"$\sqrt{P_l(\Phi)}$ $[(\mathrm{km/s})^2]$",
     }[quantity]
 
 
@@ -175,54 +188,69 @@ def _eval_field(pot, xyz: np.ndarray, t_val: float, quantity: str) -> np.ndarray
     return pot.potential(xyz, t=t_val)
 
 
-def _weighted_rms(field: np.ndarray, weights: np.ndarray) -> float:
+def _weighted_power(field: np.ndarray, weights: np.ndarray) -> float:
     sq = np.sum(field * field, axis=1) if field.ndim == 2 else (field * field)
-    return float(np.sqrt(max(0.0, float(np.dot(weights, sq)))))
+    return float(max(0.0, float(np.dot(weights, sq))))
 
 
-@st.cache_data(show_spinner="Computing harmonic amplitudes over time...", max_entries=24)
-def compute_harmonic_amplitudes(
+@st.cache_data(show_spinner="Computing harmonic power over time...", max_entries=24)
+def compute_harmonic_power(
     selected_comps: tuple[str, ...],
     l_min: int,
     l_max: int,
     quantity: str,
     radius_kpc: float,
-    normalize_by_l0: bool,
-) -> dict[int, np.ndarray]:
+) -> tuple[dict[int, np.ndarray], np.ndarray]:
+    """Compute shell-averaged power P_l(r, t) for l in [l_min, l_max] plus monopole P_0(r, t)."""
     _, times_agama, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     xyz, weights = build_sphere_quadrature(radius_kpc)
 
-    needed_orders = sorted(
-        set(range(max(0, l_min - 1), l_max + 1)) | ({0} if normalize_by_l0 else set())
-    )
+    needed_orders = sorted(set(range(max(0, l_min - 1), l_max + 1)) | {0})
     pots = {
         ord_: build_combined_potential(list(selected_comps), ord_)
         for ord_ in needed_orders
     }
 
     n_snaps = len(times_agama)
-    amps = {l_ord: np.empty(n_snaps, dtype=float) for l_ord in range(l_min, l_max + 1)}
-    a0 = np.empty(n_snaps, dtype=float) if normalize_by_l0 else None
+    power = {l_ord: np.empty(n_snaps, dtype=float) for l_ord in range(l_min, l_max + 1)}
+    p0 = np.empty(n_snaps, dtype=float)
 
     for i, t_val in enumerate(times_agama):
         cum = {
             ord_: _eval_field(pots[ord_], xyz, t_val, quantity)
             for ord_ in needed_orders
         }
+        p0[i] = _weighted_power(cum[0], weights)
         for l_ord in range(l_min, l_max + 1):
-            field_l = cum[0] if l_ord == 0 else (cum[l_ord] - cum[l_ord - 1])
-            amps[l_ord][i] = _weighted_rms(field_l, weights)
-        if a0 is not None:
-            a0[i] = _weighted_rms(cum[0], weights)
+            if l_ord == 0:
+                power[0][i] = p0[i]
+            else:
+                field_l = cum[l_ord] - cum[l_ord - 1]
+                power[l_ord][i] = _weighted_power(field_l, weights)
 
-    if a0 is not None:
-        safe_a0 = np.where(a0 > 0, a0, np.nan)
-        for l_ord in amps:
-            amps[l_ord] = amps[l_ord] / safe_a0
+    return power, p0
 
-    return amps
+
+def get_amplitude_series(
+    selected_comps: tuple[str, ...],
+    l_min: int,
+    l_max: int,
+    quantity: str,
+    radius_kpc: float,
+    is_power: bool,
+    normalize_by_l0: bool,
+) -> dict[int, np.ndarray]:
+    raw_power, p0 = compute_harmonic_power(
+        selected_comps, l_min, l_max, quantity, radius_kpc
+    )
+    safe_p0 = np.where(p0 > 0, p0, np.nan)
+    series: dict[int, np.ndarray] = {}
+    for l_ord, arr in raw_power.items():
+        vals = arr / safe_p0 if normalize_by_l0 else arr
+        series[l_ord] = vals if is_power else np.sqrt(np.maximum(0.0, vals))
+    return series
 
 
 def _init_amplitude_figure(
@@ -230,11 +258,12 @@ def _init_amplitude_figure(
     amp_series: dict[int, np.ndarray],
     quantity: str,
     radius_kpc: float,
+    is_power: bool,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
 ):
-    fig, ax = plt.subplots(figsize=(11, 3.2), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(11, 6), constrained_layout=True)
 
     plot_series: dict[int, np.ndarray] = {}
     all_vals = []
@@ -287,9 +316,10 @@ def _init_amplitude_figure(
 
     ax.grid(True, which="major", ls=":", alpha=0.25)
     ax.set_xlabel("Time [Gyr]")
-    ax.set_ylabel(amplitude_ylabel(quantity, normalize_by_l0))
-    norm_tag = " (normalized to l = 0)" if normalize_by_l0 else ""
-    ax.set_title(f"Harmonic {quantity} Amplitude at r = {radius_kpc:.0f} kpc{norm_tag}")
+    ax.set_ylabel(amplitude_ylabel(quantity, is_power, normalize_by_l0))
+    metric_name = r"Power $P_l$" if is_power else r"RMS Amplitude $\sqrt{P_l}$"
+    norm_tag = r" (normalized to $l = 0$)" if normalize_by_l0 else ""
+    ax.set_title(f"Harmonic {quantity} {metric_name} at $r = {radius_kpc:.0f}$ kpc{norm_tag}")
     ax.legend(
         loc="upper left",
         bbox_to_anchor=(1.01, 1.0),
@@ -316,6 +346,7 @@ def render_amplitude_frame_png(
     snap_idx: int,
     quantity: str,
     radius_kpc: float,
+    is_power: bool,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
@@ -323,11 +354,11 @@ def render_amplitude_frame_png(
     time_gyr, _, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
-    amp_series = compute_harmonic_amplitudes(
-        selected_comps, l_min, l_max, quantity, radius_kpc, normalize_by_l0
+    amp_series = get_amplitude_series(
+        selected_comps, l_min, l_max, quantity, radius_kpc, is_power, normalize_by_l0
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
-        time_gyr, amp_series, quantity, radius_kpc, normalize_by_l0, log_y, show_guide
+        time_gyr, amp_series, quantity, radius_kpc, is_power, normalize_by_l0, log_y, show_guide
     )
     _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, snap_idx)
 
@@ -345,6 +376,7 @@ def precompute_amplitude_frames(
     snap_step: int,
     quantity: str,
     radius_kpc: float,
+    is_power: bool,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
@@ -352,11 +384,11 @@ def precompute_amplitude_frames(
     time_gyr, _, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
-    amp_series = compute_harmonic_amplitudes(
-        selected_comps, l_min, l_max, quantity, radius_kpc, normalize_by_l0
+    amp_series = get_amplitude_series(
+        selected_comps, l_min, l_max, quantity, radius_kpc, is_power, normalize_by_l0
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
-        time_gyr, amp_series, quantity, radius_kpc, normalize_by_l0, log_y, show_guide
+        time_gyr, amp_series, quantity, radius_kpc, is_power, normalize_by_l0, log_y, show_guide
     )
 
     indices = list(range(0, len(time_gyr), snap_step))
@@ -763,22 +795,34 @@ with st.sidebar:
         st.caption(f"Cumulative expansion **l = 0..{l_max}**.")
     else:
         st.caption(
-            f"Perturbation sum **l = {l_min}..{l_max}**"
+            f"Perturbation sum **l = {l_min}..{l_max}** (monopole excluded; signed density scale)."
         )
 
     st.header("Harmonic Amplitude Plot")
     show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=False)
     if show_amp_plot:
+        amp_metric = st.radio(
+            "Amplitude metric",
+            [r"Power ($P_l$)", r"RMS amplitude ($\sqrt{P_l}$)"],
+            index=0,
+        )
+        amp_is_power = amp_metric.startswith("Power")
         amp_quantity = st.selectbox(
             "Amplitude quantity", ["Density", "Acceleration", "Potential"], index=0
         )
         amp_radius = st.slider(
             "Evaluation shell radius r [kpc]", min_value=10, max_value=300, value=50, step=10
         )
-        amp_normalize = st.checkbox("Normalize by monopole (A_l / A_0)", value=False)
+        norm_label = (
+            r"Normalize by monopole ($P_l / P_0$)"
+            if amp_is_power
+            else r"Normalize by monopole ($\sqrt{P_l / P_0}$)"
+        )
+        amp_normalize = st.checkbox(norm_label, value=False, key="amp_normalize")
         amp_log_y = st.checkbox("Logarithmic y-axis", value=True)
         amp_show_guide = st.checkbox("Show faint full trajectory", value=True)
     else:
+        amp_is_power = True
         amp_quantity = "Density"
         amp_radius = 50
         amp_normalize = False
@@ -823,7 +867,8 @@ def render_live_plots():
         if show_amp_plot:
             amp_frames = precompute_amplitude_frames(
                 tuple(selected_comps), l_min, l_max, snap_step,
-                amp_quantity, float(amp_radius), amp_normalize, amp_log_y, amp_show_guide,
+                amp_quantity, float(amp_radius), amp_is_power,
+                amp_normalize, amp_log_y, amp_show_guide,
             )
         valid_indices = list(frames.keys())
         next_pos = next(
@@ -861,7 +906,8 @@ def render_live_plots():
         else:
             amp_png = render_amplitude_frame_png(
                 tuple(selected_comps), l_min, l_max, snap_idx,
-                amp_quantity, float(amp_radius), amp_normalize, amp_log_y, amp_show_guide,
+                amp_quantity, float(amp_radius), amp_is_power,
+                amp_normalize, amp_log_y, amp_show_guide,
             )
         amp_b64 = base64.b64encode(amp_png).decode("ascii")
         st.markdown(
