@@ -28,6 +28,16 @@ COMPONENTS = {
     "LMC Halo": (f"datos/LMC.none_{LMAX_FILE}.coef_mult.h5", "multipole", True),
 }
 
+HARMONIC_COLORS = {
+    0: "#e0e0e0",
+    1: "#ff6b6b",
+    2: "#4ecdc4",
+    3: "#ffe66d",
+    4: "#a29bfe",
+    5: "#ff9f43",
+    6: "#54a0ff",
+}
+
 
 def truncate_multipole_coef(coef_string: str, lmax_new: int) -> str:
     """Keep spherical harmonics l = 0..lmax_new in an Agama Multipole text block."""
@@ -93,6 +103,20 @@ def density_colorbar_label(l_min: int, l_max: int) -> str:
     return rf"$\sum_{{l={l_min}}}^{{{l_max}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
 
 
+def amplitude_ylabel(quantity: str, normalize_by_l0: bool) -> str:
+    if normalize_by_l0:
+        return {
+            "Density": r"$\mathrm{RMS}(\rho_l)\;/\;\mathrm{RMS}(\rho_0)$",
+            "Acceleration": r"$\mathrm{RMS}(|\mathbf{a}_l|)\;/\;\mathrm{RMS}(|\mathbf{a}_0|)$",
+            "Potential": r"$\mathrm{RMS}(\Phi_l)\;/\;\mathrm{RMS}(\Phi_0)$",
+        }[quantity]
+    return {
+        "Density": r"$\mathrm{RMS}(\rho_l)$ $[M_\odot\,\mathrm{kpc}^{-3}]$",
+        "Acceleration": r"$\mathrm{RMS}(|\mathbf{a}_l|)$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$",
+        "Potential": r"$\mathrm{RMS}(\Phi_l)$ $[(\mathrm{km/s})^2]$",
+    }[quantity]
+
+
 def safe_abs_vmax(arr: np.ndarray) -> float:
     val = float(np.nanpercentile(np.abs(arr), 99.5))
     return val if (np.isfinite(val) and val > 0.0) else 1.0
@@ -122,6 +146,229 @@ def load_orbit_and_groups(orbit_file: str, sim_id: int, ref_h5: str):
         f"Mismatch: {len(snap_groups)} HDF5 snapshots vs {len(times_agama)} orbit rows."
     )
     return time_gyr, times_agama, lmc_traj, snap_groups
+
+
+@st.cache_data
+def build_sphere_quadrature(radius_kpc: float, n_theta: int = 14, n_phi: int = 28):
+    """Gauss-Legendre x uniform-phi nodes and normalized weights on a sphere of radius `radius_kpc`."""
+    mu, w_mu = np.polynomial.legendre.leggauss(n_theta)
+    sin_theta = np.sqrt(np.maximum(0.0, 1.0 - mu**2))
+    phi = np.linspace(0.0, 2.0 * np.pi, n_phi, endpoint=False)
+
+    sin_th_2d, phi_2d = np.meshgrid(sin_theta, phi, indexing="ij")
+    mu_2d = np.broadcast_to(mu[:, None], sin_th_2d.shape)
+
+    xyz = np.column_stack([
+        (radius_kpc * sin_th_2d * np.cos(phi_2d)).ravel(),
+        (radius_kpc * sin_th_2d * np.sin(phi_2d)).ravel(),
+        (radius_kpc * mu_2d).ravel(),
+    ])
+    weights = np.repeat(w_mu / (2.0 * n_phi), n_phi)
+    return xyz, weights
+
+
+def _eval_field(pot, xyz: np.ndarray, t_val: float, quantity: str) -> np.ndarray:
+    if quantity == "Density":
+        return pot.density(xyz, t=t_val)
+    if quantity == "Acceleration":
+        return pot.force(xyz, t=t_val)
+    return pot.potential(xyz, t=t_val)
+
+
+def _weighted_rms(field: np.ndarray, weights: np.ndarray) -> float:
+    sq = np.sum(field * field, axis=1) if field.ndim == 2 else (field * field)
+    return float(np.sqrt(max(0.0, float(np.dot(weights, sq)))))
+
+
+@st.cache_data(show_spinner="Computing harmonic amplitudes over time...", max_entries=24)
+def compute_harmonic_amplitudes(
+    selected_comps: tuple[str, ...],
+    l_min: int,
+    l_max: int,
+    quantity: str,
+    radius_kpc: float,
+    normalize_by_l0: bool,
+) -> dict[int, np.ndarray]:
+    _, times_agama, _, _ = load_orbit_and_groups(
+        ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
+    )
+    xyz, weights = build_sphere_quadrature(radius_kpc)
+
+    needed_orders = sorted(
+        set(range(max(0, l_min - 1), l_max + 1)) | ({0} if normalize_by_l0 else set())
+    )
+    pots = {
+        ord_: build_combined_potential(list(selected_comps), ord_)
+        for ord_ in needed_orders
+    }
+
+    n_snaps = len(times_agama)
+    amps = {l_ord: np.empty(n_snaps, dtype=float) for l_ord in range(l_min, l_max + 1)}
+    a0 = np.empty(n_snaps, dtype=float) if normalize_by_l0 else None
+
+    for i, t_val in enumerate(times_agama):
+        cum = {
+            ord_: _eval_field(pots[ord_], xyz, t_val, quantity)
+            for ord_ in needed_orders
+        }
+        for l_ord in range(l_min, l_max + 1):
+            field_l = cum[0] if l_ord == 0 else (cum[l_ord] - cum[l_ord - 1])
+            amps[l_ord][i] = _weighted_rms(field_l, weights)
+        if a0 is not None:
+            a0[i] = _weighted_rms(cum[0], weights)
+
+    if a0 is not None:
+        safe_a0 = np.where(a0 > 0, a0, np.nan)
+        for l_ord in amps:
+            amps[l_ord] = amps[l_ord] / safe_a0
+
+    return amps
+
+
+def _init_amplitude_figure(
+    time_gyr: np.ndarray,
+    amp_series: dict[int, np.ndarray],
+    quantity: str,
+    radius_kpc: float,
+    normalize_by_l0: bool,
+    log_y: bool,
+    show_guide: bool,
+):
+    fig, ax = plt.subplots(figsize=(11, 3.2), constrained_layout=True)
+
+    plot_series: dict[int, np.ndarray] = {}
+    all_vals = []
+    for l_ord, arr in amp_series.items():
+        y = np.where(arr > 0, arr, np.nan) if log_y else arr
+        plot_series[l_ord] = y
+        finite = y[np.isfinite(y)]
+        if finite.size > 0:
+            all_vals.append(finite)
+
+    use_log = log_y and len(all_vals) > 0
+
+    lines, dots = [], []
+    for l_ord, y in plot_series.items():
+        col = HARMONIC_COLORS.get(l_ord, "#ffffff")
+        if show_guide:
+            ax.plot(time_gyr, y, color=col, lw=1.0, alpha=0.22, zorder=1)
+        line, = ax.plot([], [], color=col, lw=2.0, label=f"l = {l_ord}", zorder=3)
+        dot, = ax.plot(
+            [], [], marker="o", markersize=6, ls="none",
+            markerfacecolor=col, markeredgecolor="white", markeredgewidth=0.9, zorder=4,
+        )
+        lines.append(line)
+        dots.append(dot)
+
+    cursor = ax.axvline(time_gyr[0], color="white", ls="--", lw=1.0, alpha=0.6, zorder=2)
+
+    t_lo = float(time_gyr[0])
+    t_hi = float(time_gyr[-1]) if time_gyr[-1] > time_gyr[0] else t_lo + 0.1
+    ax.set_xlim(t_lo, t_hi)
+
+    if len(all_vals) > 0:
+        concat = np.concatenate(all_vals)
+        y_min, y_max = float(np.min(concat)), float(np.max(concat))
+        if use_log:
+            ax.set_yscale("log")
+            if y_min == y_max:
+                ax.set_ylim(y_min * 0.5, y_max * 2.0)
+            else:
+                ax.set_ylim(y_min * 0.65, y_max * 1.55)
+        else:
+            if y_max <= 0:
+                ax.set_ylim(0.0, 1.0)
+            elif y_min == y_max:
+                ax.set_ylim(0.0, y_max * 1.25)
+            else:
+                ax.set_ylim(0.0, y_max * 1.12)
+    else:
+        ax.set_ylim(0.0, 1.0)
+
+    ax.grid(True, which="major", ls=":", alpha=0.25)
+    ax.set_xlabel("Time [Gyr]")
+    ax.set_ylabel(amplitude_ylabel(quantity, normalize_by_l0))
+    norm_tag = " (normalized to l = 0)" if normalize_by_l0 else ""
+    ax.set_title(f"Harmonic {quantity} Amplitude at r = {radius_kpc:.0f} kpc{norm_tag}")
+    ax.legend(
+        loc="upper left",
+        bbox_to_anchor=(1.01, 1.0),
+        frameon=False,
+        fontsize=9,
+    )
+    return fig, plot_series, lines, dots, cursor
+
+
+def _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, idx: int):
+    t_sub = time_gyr[: idx + 1]
+    t_now = time_gyr[idx]
+    for y_arr, line, dot in zip(plot_series.values(), lines, dots):
+        line.set_data(t_sub, y_arr[: idx + 1])
+        dot.set_data([t_now], [y_arr[idx]])
+    cursor.set_xdata([t_now, t_now])
+
+
+@st.cache_data(show_spinner=False, max_entries=120)
+def render_amplitude_frame_png(
+    selected_comps: tuple[str, ...],
+    l_min: int,
+    l_max: int,
+    snap_idx: int,
+    quantity: str,
+    radius_kpc: float,
+    normalize_by_l0: bool,
+    log_y: bool,
+    show_guide: bool,
+) -> bytes:
+    time_gyr, _, _, _ = load_orbit_and_groups(
+        ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
+    )
+    amp_series = compute_harmonic_amplitudes(
+        selected_comps, l_min, l_max, quantity, radius_kpc, normalize_by_l0
+    )
+    fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
+        time_gyr, amp_series, quantity, radius_kpc, normalize_by_l0, log_y, show_guide
+    )
+    _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, snap_idx)
+
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return buf.getvalue()
+
+
+@st.cache_data(show_spinner="Pre-rendering amplitude frames...", max_entries=8)
+def precompute_amplitude_frames(
+    selected_comps: tuple[str, ...],
+    l_min: int,
+    l_max: int,
+    snap_step: int,
+    quantity: str,
+    radius_kpc: float,
+    normalize_by_l0: bool,
+    log_y: bool,
+    show_guide: bool,
+) -> dict[int, bytes]:
+    time_gyr, _, _, _ = load_orbit_and_groups(
+        ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
+    )
+    amp_series = compute_harmonic_amplitudes(
+        selected_comps, l_min, l_max, quantity, radius_kpc, normalize_by_l0
+    )
+    fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
+        time_gyr, amp_series, quantity, radius_kpc, normalize_by_l0, log_y, show_guide
+    )
+
+    indices = list(range(0, len(time_gyr), snap_step))
+    frames: dict[int, bytes] = {}
+    for idx in indices:
+        _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, idx)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
+        frames[idx] = buf.getvalue()
+
+    plt.close(fig)
+    return frames
 
 
 @st.cache_data(show_spinner=False, max_entries=120)
@@ -499,8 +746,12 @@ with st.sidebar:
     lock_scale = st.checkbox("Lock color scale across time", value=True)
 
     st.header("Harmonic Controls")
+    st.caption(
+        r"Select the spherical harmonic range $l \in [l_{\min}, l_{\max}]$ "
+        #r"(or azimuthal orders $|m|$ for the MW Disk)."
+    )
     l_min, l_max = st.slider(
-        "Harmonic range (l_min to l_max)",
+        "(Drag both ends to the same value for an isolated harmonic)",
         min_value=0,
         max_value=LMAX_FILE,
         value=(0, LMAX_FILE),
@@ -512,8 +763,27 @@ with st.sidebar:
         st.caption(f"Cumulative expansion **l = 0..{l_max}**.")
     else:
         st.caption(
-            f"Perturbation sum **l = {l_min}..{l_max}** (monopole excluded; signed density scale)."
+            f"Perturbation sum **l = {l_min}..{l_max}**"
         )
+
+    st.header("Harmonic Amplitude Plot")
+    show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=False)
+    if show_amp_plot:
+        amp_quantity = st.selectbox(
+            "Amplitude quantity", ["Density", "Acceleration", "Potential"], index=0
+        )
+        amp_radius = st.slider(
+            "Evaluation shell radius r [kpc]", min_value=10, max_value=300, value=50, step=10
+        )
+        amp_normalize = st.checkbox("Normalize by monopole (A_l / A_0)", value=False)
+        amp_log_y = st.checkbox("Logarithmic y-axis", value=True)
+        amp_show_guide = st.checkbox("Show faint full trajectory", value=True)
+    else:
+        amp_quantity = "Density"
+        amp_radius = 50
+        amp_normalize = False
+        amp_log_y = True
+        amp_show_guide = True
 
     st.header("Components")
     selected_comps = st.multiselect(
@@ -550,6 +820,11 @@ def render_live_plots():
             tuple(selected_comps), l_min, l_max, snap_step,
             plane, slice_offset, box_half, n_grid, show_orbit, locked_limits,
         )
+        if show_amp_plot:
+            amp_frames = precompute_amplitude_frames(
+                tuple(selected_comps), l_min, l_max, snap_step,
+                amp_quantity, float(amp_radius), amp_normalize, amp_log_y, amp_show_guide,
+            )
         valid_indices = list(frames.keys())
         next_pos = next(
             (i for i, idx in enumerate(valid_indices) if idx > st.session_state.snap_idx),
@@ -579,6 +854,20 @@ def render_live_plots():
         f'<img src="data:image/png;base64,{b64}" style="width:100%; display:block; background:#0e1117;" />',
         unsafe_allow_html=True,
     )
+
+    if show_amp_plot:
+        if st.session_state.playing:
+            amp_png = amp_frames[snap_idx]
+        else:
+            amp_png = render_amplitude_frame_png(
+                tuple(selected_comps), l_min, l_max, snap_idx,
+                amp_quantity, float(amp_radius), amp_normalize, amp_log_y, amp_show_guide,
+            )
+        amp_b64 = base64.b64encode(amp_png).decode("ascii")
+        st.markdown(
+            f'<img src="data:image/png;base64,{amp_b64}" style="width:100%; display:block; background:#0e1117; margin-top:8px;" />',
+            unsafe_allow_html=True,
+        )
 
 
 render_live_plots()
