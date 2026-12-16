@@ -28,6 +28,7 @@ COMPONENTS = {
     "LMC Halo": (f"datos/LMC.none_{LMAX_FILE}.coef_mult.h5", "multipole", True),
 }
 
+
 def truncate_multipole_coef(coef_string: str, lmax_new: int) -> str:
     """Keep spherical harmonics l = 0..lmax_new in an Agama Multipole text block."""
     n_cols = 1 + (lmax_new + 1) ** 2
@@ -84,6 +85,19 @@ def truncate_cylspline_coef(coef_string: str, mmax_new: int) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def density_colorbar_label(l_min: int, l_max: int) -> str:
+    if l_min == 0:
+        return r"$\log_{10}(\rho)$ $[M_\odot\,\mathrm{kpc}^{-3}]$"
+    if l_min == l_max:
+        return rf"$\rho_{{{l_min}}}$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+    return rf"$\sum_{{l={l_min}}}^{{{l_max}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+
+
+def safe_abs_vmax(arr: np.ndarray) -> float:
+    val = float(np.nanpercentile(np.abs(arr), 99.5))
+    return val if (np.isfinite(val) and val > 0.0) else 1.0
+
+
 # Cached data & potential loaders
 @st.cache_data
 def load_orbit_and_groups(orbit_file: str, sim_id: int, ref_h5: str):
@@ -109,11 +123,12 @@ def load_orbit_and_groups(orbit_file: str, sim_id: int, ref_h5: str):
     )
     return time_gyr, times_agama, lmc_traj, snap_groups
 
+
 @st.cache_data(show_spinner=False, max_entries=120)
 def render_frame_png(
     selected_comps: tuple[str, ...],
-    mode: str,
-    l_val: int,
+    l_min: int,
+    l_max: int,
     snap_idx: int,
     plane: str,
     slice_offset: float,
@@ -128,8 +143,8 @@ def render_frame_png(
     xyz, grid, xlabel, ylabel, orb_u_col, orb_v_col = build_grid_and_plane(
         plane, slice_offset, box_half, n_grid
     )
-    log_acc, den, mode_label, isolated_nonzero = evaluate_snapshot(
-        list(selected_comps), mode, l_val, times_agama[snap_idx], xyz, n_grid
+    log_acc, den, mode_label, is_signed = evaluate_snapshot(
+        list(selected_comps), l_min, l_max, times_agama[snap_idx], xyz, n_grid
     )
 
     fig, ax = plt.subplots(
@@ -141,8 +156,8 @@ def render_frame_png(
         vmin_a, vmax_a, vmin_d, vmax_d = locked_limits
     else:
         vmin_a, vmax_a = np.nanpercentile(log_acc, [2, 99.5])
-        if isolated_nonzero:
-            vmax_d = float(np.nanpercentile(np.abs(den), 99.5)) or 1.0
+        if is_signed:
+            vmax_d = safe_abs_vmax(den)
             vmin_d = -vmax_d
         else:
             log_den_tmp = np.log10(np.where(den > 0, den, np.nan))
@@ -155,19 +170,16 @@ def render_frame_png(
     cb0.set_label(r"$\log_{10}(|\mathbf{a}|)$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$")
     ax[0].set_title(f"Acceleration | {mode_label}")
 
-    if isolated_nonzero:
+    if is_signed:
         norm_d = SymLogNorm(linthresh=vmax_d * 1e-3, vmin=vmin_d, vmax=vmax_d)
         im1 = ax[1].imshow(den, origin="lower", extent=extent, cmap="RdBu_r", norm=norm_d)
-        cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-        cb1.set_label(r"$\rho_l$ $[M_\odot\,\mathrm{kpc}^{-3}]$")
     else:
         log_den = np.log10(np.where(den > 0, den, np.nan))
         im1 = ax[1].imshow(
             log_den, origin="lower", extent=extent, cmap="cubehelix", vmin=vmin_d, vmax=vmax_d
         )
-        cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-        cb1.set_label(r"$\log_{10}(\rho)$ $[M_\odot\,\mathrm{kpc}^{-3}]$")
-
+    cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
+    cb1.set_label(density_colorbar_label(l_min, l_max))
     ax[1].set_title(f"Density | {mode_label}")
 
     path = lmc_traj[: snap_idx + 1]
@@ -199,11 +211,12 @@ def render_frame_png(
     plt.close(fig)
     return buf.getvalue()
 
+
 @st.cache_data(show_spinner="Pre-rendering animation frames...", max_entries=8)
 def precompute_frames(
     selected_comps: tuple[str, ...],
-    mode: str,
-    l_val: int,
+    l_min: int,
+    l_max: int,
     snap_step: int,
     plane: str,
     slice_offset: float,
@@ -221,16 +234,16 @@ def precompute_frames(
     extent = [grid[0], grid[-1], grid[0], grid[-1]]
     indices = list(range(0, len(time_gyr), snap_step))
 
-    log_acc0, den0, mode_label, isolated_nonzero = evaluate_snapshot(
-        list(selected_comps), mode, l_val, times_agama[indices[0]], xyz, n_grid
+    log_acc0, den0, mode_label, is_signed = evaluate_snapshot(
+        list(selected_comps), l_min, l_max, times_agama[indices[0]], xyz, n_grid
     )
 
     if locked_limits is not None:
         vmin_a, vmax_a, vmin_d, vmax_d = locked_limits
     else:
         vmin_a, vmax_a = np.nanpercentile(log_acc0, [2, 99.5])
-        if isolated_nonzero:
-            vmax_d = float(np.nanpercentile(np.abs(den0), 99.5)) or 1.0
+        if is_signed:
+            vmax_d = safe_abs_vmax(den0)
             vmin_d = -vmax_d
         else:
             log_den0_tmp = np.log10(np.where(den0 > 0, den0, np.nan))
@@ -247,19 +260,16 @@ def precompute_frames(
     cb0.set_label(r"$\log_{10}(|\mathbf{a}|)$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$")
     ax[0].set_title(f"Acceleration | {mode_label}")
 
-    if isolated_nonzero:
+    if is_signed:
         norm_d = SymLogNorm(linthresh=vmax_d * 1e-3, vmin=vmin_d, vmax=vmax_d)
         im1 = ax[1].imshow(den0, origin="lower", extent=extent, cmap="RdBu_r", norm=norm_d)
-        cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-        cb1.set_label(r"$\rho_l$ $[M_\odot\,\mathrm{kpc}^{-3}]$")
     else:
         log_den0 = np.log10(np.where(den0 > 0, den0, np.nan))
         im1 = ax[1].imshow(
             log_den0, origin="lower", extent=extent, cmap="cubehelix", vmin=vmin_d, vmax=vmax_d
         )
-        cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-        cb1.set_label(r"$\log_{10}(\rho)$ $[M_\odot\,\mathrm{kpc}^{-3}]$")
-
+    cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
+    cb1.set_label(density_colorbar_label(l_min, l_max))
     ax[1].set_title(f"Density | {mode_label}")
 
     trails, stars, texts = [], [], []
@@ -289,11 +299,11 @@ def precompute_frames(
             log_acc, den = log_acc0, den0
         else:
             log_acc, den, _, _ = evaluate_snapshot(
-                list(selected_comps), mode, l_val, times_agama[idx], xyz, n_grid
+                list(selected_comps), l_min, l_max, times_agama[idx], xyz, n_grid
             )
 
         im0.set_data(log_acc)
-        if isolated_nonzero:
+        if is_signed:
             im1.set_data(den)
         else:
             im1.set_data(np.log10(np.where(den > 0, den, np.nan)))
@@ -301,8 +311,8 @@ def precompute_frames(
         if locked_limits is None:
             va_lo, va_hi = np.nanpercentile(log_acc, [2, 99.5])
             im0.set_clim(va_lo, va_hi)
-            if isolated_nonzero:
-                vd_hi = float(np.nanpercentile(np.abs(den), 99.5)) or 1.0
+            if is_signed:
+                vd_hi = safe_abs_vmax(den)
                 im1.set_norm(SymLogNorm(linthresh=vd_hi * 1e-3, vmin=-vd_hi, vmax=vd_hi))
             else:
                 ld_tmp = np.log10(np.where(den > 0, den, np.nan))
@@ -386,40 +396,41 @@ def build_grid_and_plane(plane: str, slice_offset: float, box_half: int, n_grid:
 
 def evaluate_snapshot(
     selected_comps: list[str],
-    mode: str,
-    l_val: int,
+    l_min: int,
+    l_max: int,
     t_val: float,
     xyz: np.ndarray,
     n_grid: int,
 ):
-    isolated_nonzero = (mode == "Isolated harmonic l") and (l_val >= 1)
+    is_signed = l_min >= 1
 
-    if not isolated_nonzero:
-        pot = build_combined_potential(selected_comps, l_val)
+    if l_min == 0:
+        pot = build_combined_potential(selected_comps, l_max)
         den = pot.density(xyz, t=t_val).reshape(n_grid, n_grid).T
         acc_vec = pot.force(xyz, t=t_val)
-        mode_label = (
-            f"l = 0..{l_val}" if mode == "Expansion up to l" else "Isolated l = 0 (monopole)"
-        )
     else:
-        pot_hi = build_combined_potential(selected_comps, l_val)
-        pot_lo = build_combined_potential(selected_comps, l_val - 1)
+        pot_hi = build_combined_potential(selected_comps, l_max)
+        pot_lo = build_combined_potential(selected_comps, l_min - 1)
         den = (
             pot_hi.density(xyz, t=t_val) - pot_lo.density(xyz, t=t_val)
         ).reshape(n_grid, n_grid).T
         acc_vec = pot_hi.force(xyz, t=t_val) - pot_lo.force(xyz, t=t_val)
-        mode_label = f"Isolated l = {l_val}"
+
+    if l_min == l_max:
+        mode_label = "l = 0 (monopole)" if l_min == 0 else f"Isolated l = {l_min}"
+    else:
+        mode_label = f"l = {l_min}..{l_max}"
 
     acc_mag = np.linalg.norm(acc_vec, axis=1).reshape(n_grid, n_grid).T
     log_acc = np.log10(np.where(acc_mag > 0, acc_mag, np.nan))
-    return log_acc, den, mode_label, isolated_nonzero
+    return log_acc, den, mode_label, is_signed
 
 
 @st.cache_data(show_spinner=False)
 def get_locked_color_limits(
     selected_comps: tuple[str, ...],
-    mode: str,
-    l_val: int,
+    l_min: int,
+    l_max: int,
     plane: str,
     slice_offset: float,
     box_half: int,
@@ -433,19 +444,18 @@ def get_locked_color_limits(
     sample_idxs = sorted({0, len(times_agama_arr) // 2, len(times_agama_arr) - 1})
 
     acc_samples, den_samples = [], []
-    isolated_nonzero = (mode == "Isolated harmonic l") and (l_val >= 1)
+    is_signed = l_min >= 1
 
     for idx in sample_idxs:
         log_acc, den, _, _ = evaluate_snapshot(
-            list(selected_comps), mode, l_val, times_agama_arr[idx], xyz, n_grid
+            list(selected_comps), l_min, l_max, times_agama_arr[idx], xyz, n_grid
         )
         acc_samples.append(log_acc)
-        den_samples.append(den if isolated_nonzero else np.log10(np.where(den > 0, den, np.nan)))
+        den_samples.append(den if is_signed else np.log10(np.where(den > 0, den, np.nan)))
 
     vmin_a, vmax_a = np.nanpercentile(np.concatenate(acc_samples), [2, 99.5])
-    if isolated_nonzero:
-        vmax_d = float(np.nanpercentile(np.abs(np.concatenate(den_samples)), 99.5))
-        vmax_d = vmax_d if vmax_d > 0 else 1.0
+    if is_signed:
+        vmax_d = safe_abs_vmax(np.concatenate(den_samples))
         vmin_d = -vmax_d
     else:
         vmin_d, vmax_d = np.nanpercentile(np.concatenate(den_samples), [2, 99.5])
@@ -489,14 +499,21 @@ with st.sidebar:
     lock_scale = st.checkbox("Lock color scale across time", value=True)
 
     st.header("Harmonic Controls")
-    mode = st.radio("Display mode", ["Expansion up to l", "Isolated harmonic l"])
-    l_val = st.slider(
-        "Harmonic order l",
+    l_min, l_max = st.slider(
+        "Harmonic range (l_min to l_max)",
         min_value=0,
         max_value=LMAX_FILE,
-        value=2 if mode == "Isolated harmonic l" else LMAX_FILE,
+        value=(0, LMAX_FILE),
         step=1,
     )
+    if l_min == l_max:
+        st.caption(f"Isolated harmonic **l = {l_min}**.")
+    elif l_min == 0:
+        st.caption(f"Cumulative expansion **l = 0..{l_max}**.")
+    else:
+        st.caption(
+            f"Perturbation sum **l = {l_min}..{l_max}** (monopole excluded; signed density scale)."
+        )
 
     st.header("Components")
     selected_comps = st.multiselect(
@@ -518,11 +535,10 @@ if not selected_comps:
 
 if lock_scale:
     locked_limits = get_locked_color_limits(
-        tuple(selected_comps), mode, l_val, plane, slice_offset, box_half, n_grid
+        tuple(selected_comps), l_min, l_max, plane, slice_offset, box_half, n_grid
     )
 else:
     locked_limits = None
-
 
 run_every = frame_delay if st.session_state.playing else None
 
@@ -531,7 +547,7 @@ run_every = frame_delay if st.session_state.playing else None
 def render_live_plots():
     if st.session_state.playing:
         frames = precompute_frames(
-            tuple(selected_comps), mode, l_val, snap_step,
+            tuple(selected_comps), l_min, l_max, snap_step,
             plane, slice_offset, box_half, n_grid, show_orbit, locked_limits,
         )
         valid_indices = list(frames.keys())
@@ -554,7 +570,7 @@ def render_live_plots():
         png_bytes = frames[snap_idx]
     else:
         png_bytes = render_frame_png(
-            tuple(selected_comps), mode, l_val, snap_idx,
+            tuple(selected_comps), l_min, l_max, snap_idx,
             plane, slice_offset, box_half, n_grid, show_orbit, locked_limits,
         )
 
