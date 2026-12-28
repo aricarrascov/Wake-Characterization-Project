@@ -96,15 +96,18 @@ def truncate_cylspline_coef(coef_string: str, mmax_new: int) -> str:
     return "\n".join(out_lines) + "\n"
 
 
-def parse_multipole_phi_table(
-    coef_string: str,
-) -> tuple[np.ndarray, np.ndarray, dict[int, list[int]]]:
-    """
-    Parse the #Phi coefficient table from an Agama Multipole text block.
-    Returns (radii, coefs, l_to_col_indices), ignoring the trailing #dPhi/dr block.
+def parse_multipole_phi_coefs(coef_string: str) -> tuple[np.ndarray, dict[int, np.ndarray]]:
+    """Parse the #Phi coefficient table from an Agama Multipole text block.
+
+    Returns
+    -------
+    radii : np.ndarray, shape (Nr,)
+    coefs_by_l : dict[int, np.ndarray]
+        Mapping l -> array of shape (Nr, n_m) containing Phi_{l,m}(r).
     """
     in_coefs = False
-    header_cols: list[str] | None = None
+    col_l_indices: dict[int, list[int]] = {}
+    radii: list[float] = []
     rows: list[list[float]] = []
 
     for line in coef_string.splitlines():
@@ -114,71 +117,81 @@ def parse_multipole_phi_table(
                 in_coefs = True
             continue
 
+        if stripped.lower().startswith("#dphi"):
+            break
+
+        if stripped.startswith("#radius"):
+            if rows:
+                break
+            headers = stripped.split()[1:]
+            for idx, token in enumerate(headers):
+                match = re.search(r"l=(\d+)", token)
+                if match:
+                    l_ord = int(match.group(1))
+                    col_l_indices.setdefault(l_ord, []).append(idx)
+            continue
+
         if stripped == "":
             if rows:
                 break
             continue
 
         if stripped.startswith("#"):
-            low = stripped.lower()
-            if "dphi" in low:
-                break
-            if low.startswith("#radius"):
-                if rows:
-                    break
-                header_cols = stripped.split()
             continue
 
-        rows.append([float(x) for x in stripped.split()])
+        parts = stripped.split()
+        radii.append(float(parts[0]))
+        rows.append([float(x) for x in parts[1:]])
 
-    if not rows:
-        raise ValueError("No Multipole #Phi coefficient rows found in HDF5 snapshot.")
+    radii_arr = np.asarray(radii, dtype=float)
+    data = np.asarray(rows, dtype=float)
+    if data.size == 0:
+        return radii_arr, {}
 
-    data = np.asarray(rows, dtype=np.float64)
-    radii = data[:, 0]
-    coefs = data[:, 1:]
-    n_coef_cols = coefs.shape[1]
-
-    l_to_cols: dict[int, list[int]] = {}
-    parsed_from_header = False
-    if header_cols is not None and len(header_cols) - 1 == n_coef_cols:
-        temp_map: dict[int, list[int]] = {}
-        ok = True
-        for col_idx, tok in enumerate(header_cols[1:]):
-            m_l = re.search(r"l\s*=\s*(\d+)", tok, flags=re.IGNORECASE)
-            if m_l is not None:
-                l_ord = int(m_l.group(1))
-            else:
-                m_pair = re.match(r"^(\d+)[,:]\s*(-?\d+)$", tok)
-                if m_pair is None:
-                    ok = False
-                    break
-                l_ord = int(m_pair.group(1))
-            temp_map.setdefault(l_ord, []).append(col_idx)
-        if ok and temp_map:
-            l_to_cols = temp_map
-            parsed_from_header = True
-
-    if not parsed_from_header:
-        # Standard Agama symmetry=none layout: l=0 -> [0], l=1 -> [1,2,3], ...
+    # Fallback if column headers did not contain explicit l=...,m=... labels
+    if not col_l_indices:
+        n_cols = data.shape[1]
         l_ord = 0
-        while l_ord * l_ord < n_coef_cols:
+        while l_ord * l_ord < n_cols:
             start = l_ord * l_ord
-            end = min((l_ord + 1) * (l_ord + 1), n_coef_cols)
-            l_to_cols[l_ord] = list(range(start, end))
+            end = min((l_ord + 1) ** 2, n_cols)
+            col_l_indices[l_ord] = list(range(start, end))
             l_ord += 1
 
-    return radii, coefs, l_to_cols
+    coefs_by_l = {l_ord: data[:, idxs] for l_ord, idxs in col_l_indices.items()}
+    return radii_arr, coefs_by_l
 
 
-def parse_cylspline_phi_power(coef_string: str) -> dict[int, float]:
-    """
-    Parse the #Phi section of an Agama CylSpline text block and return
-    sum-of-squares coefficient power grouped by azimuthal order |m|.
+def parse_cylspline_phi_coefs(
+    coef_string: str,
+) -> tuple[np.ndarray, np.ndarray, dict[int, list[np.ndarray]]]:
+    """Parse the #Phi coefficient blocks from an Agama CylSpline text block.
+
+    Returns
+    -------
+    R_vals : np.ndarray, shape (NR,)
+    z_vals : np.ndarray, shape (Nz,)
+    blocks_by_abs_m : dict[int, list[np.ndarray]]
+        Mapping |m| -> list of 2-D arrays of shape (Nz, NR) for +m and -m.
     """
     in_coefs = False
     current_m: int | None = None
-    power_by_abs_m: dict[int, float] = {}
+    R_vals: list[float] = []
+    z_vals_ref: list[float] = []
+    current_z: list[float] = []
+    current_rows: list[list[float]] = []
+    blocks_by_abs_m: dict[int, list[np.ndarray]] = {}
+
+    def flush_block():
+        nonlocal current_m, current_z, current_rows, z_vals_ref
+        if current_m is not None and current_rows:
+            arr = np.asarray(current_rows, dtype=float)
+            blocks_by_abs_m.setdefault(abs(current_m), []).append(arr)
+            if not z_vals_ref:
+                z_vals_ref = list(current_z)
+        current_m = None
+        current_z = []
+        current_rows = []
 
     for line in coef_string.splitlines():
         stripped = line.strip()
@@ -187,45 +200,39 @@ def parse_cylspline_phi_power(coef_string: str) -> dict[int, float]:
                 in_coefs = True
             continue
 
-        if stripped == "":
-            continue
-
-        if stripped in ("#dPhi/dR", "#dPhi/dz") or stripped.lower().startswith("#dphi"):
+        if stripped.lower().startswith("#dphi"):
+            flush_block()
             break
-        if stripped == "#Phi":
+
+        if stripped == "":
+            if current_rows:
+                flush_block()
             continue
 
         parts = stripped.split()
         if len(parts) == 2 and parts[1] == "#m":
+            flush_block()
             current_m = int(parts[0])
-            power_by_abs_m.setdefault(abs(current_m), 0.0)
             continue
 
-        if stripped.startswith("#") or current_m is None:
+        if stripped.startswith("#"):
+            if current_m is not None and not R_vals and len(parts) > 1:
+                try:
+                    R_vals = [float(x) for x in parts[1:]]
+                except ValueError:
+                    pass
             continue
 
-        # First column is the R/z grid coordinate; remaining columns are Phi_m values
-        vals = np.asarray(parts[1:], dtype=np.float64)
-        power_by_abs_m[abs(current_m)] += float(np.dot(vals, vals))
+        if current_m is not None:
+            current_z.append(float(parts[0]))
+            current_rows.append([float(x) for x in parts[1:]])
 
-    return power_by_abs_m
-
-
-def _interp_multipole_coefs(
-    radii: np.ndarray, coefs: np.ndarray, radius_kpc: float
-) -> np.ndarray:
-    """Interpolate each Phi_{lm}(r) column at `radius_kpc` (log-r where positive)."""
-    r_clamped = float(np.clip(radius_kpc, radii[0], radii[-1]))
-    pos_mask = radii > 0.0
-    if np.all(pos_mask) or (np.any(pos_mask) and r_clamped >= radii[pos_mask][0]):
-        r_use = np.log(radii[pos_mask])
-        c_use = coefs[pos_mask]
-        x_target = np.log(r_clamped)
-    else:
-        r_use = radii
-        c_use = coefs
-        x_target = r_clamped
-    return np.array([np.interp(x_target, r_use, c_use[:, j]) for j in range(c_use.shape[1])])
+    flush_block()
+    return (
+        np.asarray(R_vals, dtype=float),
+        np.asarray(z_vals_ref, dtype=float),
+        blocks_by_abs_m,
+    )
 
 
 def density_colorbar_label(l_min: int, l_max: int) -> str:
@@ -243,18 +250,14 @@ def amplitude_ylabel(
     is_cylspline_coef: bool = False,
 ) -> str:
     if quantity == "Coefficient Power":
-        sub = "|m|" if is_cylspline_coef else "l"
+        idx_sym = "|m|" if is_cylspline_coef else "l"
         if normalize_by_l0:
-            return (
-                rf"$P_{{{sub}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}$"
-                if is_power
-                else rf"$\sqrt{{P_{{{sub}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}}}$"
-            )
-        return (
-            rf"$P_{{{sub}}}^{{\mathrm{{coef}}}}$ $[(\mathrm{{km/s}})^4]$"
-            if is_power
-            else rf"$\sqrt{{P_{{{sub}}}^{{\mathrm{{coef}}}}}}$ $[(\mathrm{{km/s}})^2]$"
-        )
+            if is_power:
+                return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}$"
+            return rf"$\sqrt{{P_{{{idx_sym}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}}}$"
+        if is_power:
+            return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}} = \sum c^2$ $[(\mathrm{{km/s}})^4]$"
+        return rf"$\sqrt{{P_{{{idx_sym}}}^{{\mathrm{{coef}}}}}} = \sqrt{{\sum c^2}}$ $[(\mathrm{{km/s}})^2]$"
 
     if normalize_by_l0:
         if is_power:
@@ -314,14 +317,22 @@ def load_orbit_and_groups(orbit_file: str, sim_id: int, ref_h5: str):
 
 
 @st.cache_data
-def get_multipole_radial_bounds(comp_name: str) -> tuple[float, float]:
-    h5_path, _, _ = COMPONENTS[comp_name]
+def get_component_radial_bounds(comp_name: str) -> tuple[float, float]:
+    """Return (r_min, r_max) [kpc] of the first snapshot's coefficient grid."""
+    h5_path, kind, _ = COMPONENTS[comp_name]
     _, _, _, snap_groups = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     raw = load_coef_from_h5(h5_path, snap_groups[0])
-    radii, _, _ = parse_multipole_phi_table(raw)
-    return float(radii[0]), float(radii[-1])
+    if kind == "multipole":
+        radii, _ = parse_multipole_phi_coefs(raw)
+        if radii.size > 0:
+            return float(radii[0]), float(radii[-1])
+    else:
+        R_vals, _, _ = parse_cylspline_phi_coefs(raw)
+        if R_vals.size > 0:
+            return float(R_vals[0]), float(R_vals[-1])
+    return 0.0, 500.0
 
 
 @st.cache_data
@@ -396,7 +407,19 @@ def compute_harmonic_power(
     return power, p0
 
 
-@st.cache_data(show_spinner="Reading BFE coefficient power from HDF5...", max_entries=24)
+def _interp_multipole_row(radii: np.ndarray, cols: np.ndarray, radius_kpc: float) -> np.ndarray:
+    """Interpolate Phi_{l,m}(r) along log(r) (or linear r if r=0 is in grid) at `radius_kpc`."""
+    r_clamped = float(np.clip(radius_kpc, radii[0], radii[-1]))
+    if radii[0] > 0.0 and r_clamped > 0.0:
+        x_grid = np.log(radii)
+        x_eval = np.log(r_clamped)
+    else:
+        x_grid = radii
+        x_eval = r_clamped
+    return np.array([np.interp(x_eval, x_grid, cols[:, j]) for j in range(cols.shape[1])])
+
+
+@st.cache_data(show_spinner="Reading BFE coefficient power over time...", max_entries=24)
 def compute_coefficient_power(
     comp_name: str,
     l_min: int,
@@ -404,11 +427,7 @@ def compute_coefficient_power(
     radial_mode: str,
     radius_kpc: float,
 ) -> tuple[dict[int, np.ndarray], np.ndarray]:
-    """
-    Compute raw coefficient power P_l = sum c^2 directly from a component's HDF5 #Phi table.
-    For Multipole: sum over m=-l..l (and optionally all radial grid nodes, or at `radius_kpc`).
-    For CylSpline: sum over m = +-|m| and all (R, z) grid nodes.
-    """
+    """Compute raw BFE coefficient power P_l = sum c^2 directly from an HDF5 archive."""
     h5_path, kind, _ = COMPONENTS[comp_name]
     _, _, _, snap_groups = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
@@ -417,6 +436,7 @@ def compute_coefficient_power(
     n_snaps = len(snap_groups)
     power = {ord_: np.zeros(n_snaps, dtype=float) for ord_ in range(l_min, l_max + 1)}
     p0 = np.zeros(n_snaps, dtype=float)
+    use_single_r = radial_mode == "Single shell radius"
 
     with h5py.File(h5_path, "r") as f:
         for i, grp in enumerate(snap_groups):
@@ -424,27 +444,51 @@ def compute_coefficient_power(
             coef_str = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
 
             if kind == "multipole":
-                radii, coefs, l_to_cols = parse_multipole_phi_table(coef_str)
-                if radial_mode == "At evaluation shell radius r":
-                    c_vec = _interp_multipole_coefs(radii, coefs, radius_kpc)
-                    cols0 = l_to_cols.get(0, [])
-                    p0[i] = float(np.sum(c_vec[cols0] ** 2)) if cols0 else 0.0
-                    for l_ord in range(l_min, l_max + 1):
-                        cols = l_to_cols.get(l_ord, [])
-                        power[l_ord][i] = float(np.sum(c_vec[cols] ** 2)) if cols else 0.0
-                else:
-                    cols0 = l_to_cols.get(0, [])
-                    p0[i] = float(np.sum(coefs[:, cols0] ** 2)) if cols0 else 0.0
-                    for l_ord in range(l_min, l_max + 1):
-                        cols = l_to_cols.get(l_ord, [])
-                        power[l_ord][i] = (
-                            float(np.sum(coefs[:, cols] ** 2)) if cols else 0.0
+                radii, coefs_by_l = parse_multipole_phi_coefs(coef_str)
+                if 0 in coefs_by_l and radii.size > 0:
+                    c0 = (
+                        _interp_multipole_row(radii, coefs_by_l[0], radius_kpc)
+                        if use_single_r
+                        else coefs_by_l[0]
+                    )
+                    p0[i] = float(np.sum(c0 * c0))
+
+                for l_ord in range(l_min, l_max + 1):
+                    if l_ord == 0:
+                        power[0][i] = p0[i]
+                    elif l_ord in coefs_by_l and radii.size > 0:
+                        cl = (
+                            _interp_multipole_row(radii, coefs_by_l[l_ord], radius_kpc)
+                            if use_single_r
+                            else coefs_by_l[l_ord]
                         )
+                        power[l_ord][i] = float(np.sum(cl * cl))
             else:
-                by_m = parse_cylspline_phi_power(coef_str)
-                p0[i] = by_m.get(0, 0.0)
+                R_vals, z_vals, blocks_by_m = parse_cylspline_phi_coefs(coef_str)
+                iz0 = int(np.argmin(np.abs(z_vals))) if z_vals.size > 0 else 0
+                r_clamped = (
+                    float(np.clip(radius_kpc, R_vals[0], R_vals[-1]))
+                    if R_vals.size > 0
+                    else 0.0
+                )
+
+                def _block_power(blocks: list[np.ndarray]) -> float:
+                    total = 0.0
+                    for arr in blocks:
+                        if use_single_r and R_vals.size > 0:
+                            val = float(np.interp(r_clamped, R_vals, arr[iz0, :]))
+                            total += val * val
+                        else:
+                            total += float(np.sum(arr * arr))
+                    return total
+
+                if 0 in blocks_by_m:
+                    p0[i] = _block_power(blocks_by_m[0])
                 for m_ord in range(l_min, l_max + 1):
-                    power[m_ord][i] = by_m.get(m_ord, 0.0)
+                    if m_ord == 0:
+                        power[0][i] = p0[i]
+                    elif m_ord in blocks_by_m:
+                        power[m_ord][i] = _block_power(blocks_by_m[m_ord])
 
     return power, p0
 
@@ -457,8 +501,8 @@ def get_amplitude_series(
     radius_kpc: float,
     is_power: bool,
     normalize_by_l0: bool,
-    coef_comp: str = "",
-    coef_radial_mode: str = "Sum over all radial nodes",
+    coef_comp: str,
+    coef_radial_mode: str,
 ) -> dict[int, np.ndarray]:
     if quantity == "Coefficient Power":
         raw_power, p0 = compute_coefficient_power(
@@ -468,7 +512,6 @@ def get_amplitude_series(
         raw_power, p0 = compute_harmonic_power(
             selected_comps, l_min, l_max, quantity, radius_kpc
         )
-
     safe_p0 = np.where(p0 > 0, p0, np.nan)
     series: dict[int, np.ndarray] = {}
     for l_ord, arr in raw_power.items():
@@ -486,8 +529,8 @@ def _init_amplitude_figure(
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
-    coef_comp: str = "",
-    coef_radial_mode: str = "Sum over all radial nodes",
+    coef_comp: str,
+    coef_radial_mode: str,
 ):
     fig, ax = plt.subplots(figsize=(11, 4), constrained_layout=True)
 
@@ -511,9 +554,7 @@ def _init_amplitude_figure(
         col = HARMONIC_COLORS.get(l_ord, "#ffffff")
         if show_guide:
             ax.plot(time_gyr, y, color=col, lw=1.0, alpha=0.22, zorder=1)
-        line, = ax.plot(
-            [], [], color=col, lw=2.0, label=f"{order_prefix} = {l_ord}", zorder=3
-        )
+        line, = ax.plot([], [], color=col, lw=2.0, label=f"{order_prefix} = {l_ord}", zorder=3)
         dot, = ax.plot(
             [], [], marker="o", markersize=6, ls="none",
             markerfacecolor=col, markeredgecolor="white", markeredgewidth=0.9, zorder=4,
@@ -548,34 +589,26 @@ def _init_amplitude_figure(
 
     ax.grid(True, which="major", ls=":", alpha=0.25)
     ax.set_xlabel("Time [Gyr]")
-    ax.set_ylabel(
-        amplitude_ylabel(quantity, is_power, normalize_by_l0, is_cylspline_coef)
+    ax.set_ylabel(amplitude_ylabel(quantity, is_power, normalize_by_l0, is_cylspline_coef))
+
+    idx_sym = "|m|" if is_cylspline_coef else "l"
+    metric_name = rf"Power $P_{{{idx_sym}}}$" if is_power else rf"RMS Amplitude $\sqrt{{P_{{{idx_sym}}}}}$"
+    norm_tag = (
+        rf" (normalized to ${idx_sym} = 0$)" if normalize_by_l0 else ""
     )
 
     if is_coef_mode:
-        metric_name = (
-            (r"Power $P_{|m|}$" if is_power else r"Amplitude $\sqrt{P_{|m|}}$")
-            if is_cylspline_coef
-            else (r"Power $P_l$" if is_power else r"Amplitude $\sqrt{P_l}$")
-        )
-        norm_tag = (
-            r" (normalized to $|m| = 0$)" if is_cylspline_coef else r" (normalized to $l = 0$)"
-        ) if normalize_by_l0 else ""
-        if is_cylspline_coef:
-            loc_tag = "summed over (R, z) grid"
-        elif coef_radial_mode == "At evaluation shell radius r":
-            r_lo, r_hi = get_multipole_radial_bounds(coef_comp)
-            r_eff = float(np.clip(radius_kpc, r_lo, r_hi))
-            loc_tag = f"at $r = {r_eff:.0f}$ kpc"
+        if coef_radial_mode == "Single shell radius":
+            loc_tag = (
+                f"at $R = {radius_kpc:.0f}$ kpc, $z \\approx 0$"
+                if is_cylspline_coef
+                else f"at $r = {radius_kpc:.0f}$ kpc"
+            )
         else:
-            loc_tag = "summed over radial grid"
-        ax.set_title(f"{coef_comp} Coefficient {metric_name} ({loc_tag}){norm_tag}")
+            loc_tag = "(summed over $R, z$ grid)" if is_cylspline_coef else "(summed over radial grid)"
+        ax.set_title(f"{coef_comp} Coefficient {metric_name} {loc_tag}{norm_tag}")
     else:
-        metric_name = r"Power $P_l$" if is_power else r"RMS Amplitude $\sqrt{P_l}$"
-        norm_tag = r" (normalized to $l = 0$)" if normalize_by_l0 else ""
-        ax.set_title(
-            f"Harmonic {quantity} {metric_name} at $r = {radius_kpc:.0f}$ kpc{norm_tag}"
-        )
+        ax.set_title(f"Harmonic {quantity} {metric_name} at $r = {radius_kpc:.0f}$ kpc{norm_tag}")
 
     ax.legend(
         loc="upper left",
@@ -607,8 +640,8 @@ def render_amplitude_frame_png(
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
-    coef_comp: str = "",
-    coef_radial_mode: str = "Sum over all radial nodes",
+    coef_comp: str,
+    coef_radial_mode: str,
 ) -> bytes:
     time_gyr, _, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
@@ -641,8 +674,8 @@ def precompute_amplitude_frames(
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
-    coef_comp: str = "",
-    coef_radial_mode: str = "Sum over all radial nodes",
+    coef_comp: str,
+    coef_radial_mode: str,
 ) -> dict[int, bytes]:
     time_gyr, _, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
@@ -1045,7 +1078,7 @@ with st.sidebar:
     st.header("Harmonic Controls")
     st.caption(
         r"Select the spherical harmonic range $l \in [l_{\min}, l_{\max}]$ "
-        # r"(or azimuthal orders $|m|$ for the MW Disk)."
+        #r"(or azimuthal orders $|m|$ for the MW Disk)."
     )
     l_min, l_max = st.slider(
         "(Drag both ends to the same value for an isolated harmonic)",
@@ -1064,16 +1097,7 @@ with st.sidebar:
         )
 
     st.header("Harmonic Amplitude Plot")
-    show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=True)
-    coef_comp = "MW Halo"
-    coef_radial_mode = "Sum over all radial nodes"
-    amp_is_power = True
-    amp_quantity = "Density"
-    amp_radius = 50
-    amp_normalize = False
-    amp_log_y = True
-    amp_show_guide = True
-
+    show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=False)
     if show_amp_plot:
         amp_metric = st.radio(
             "Amplitude metric",
@@ -1088,37 +1112,41 @@ with st.sidebar:
         )
 
         if amp_quantity == "Coefficient Power":
-            coef_comp = st.selectbox(
+            amp_coef_comp = st.selectbox(
                 "Coefficient component",
                 options=list(COMPONENTS.keys()),
                 index=0,
-                help="Raw BFE coefficients are stored per component in its own HDF5 file and center frame.",
             )
-            if COMPONENTS[coef_comp][1] == "multipole":
-                coef_radial_mode = st.radio(
-                    "Radial aggregation",
-                    ["Sum over all radial nodes", "At evaluation shell radius r"],
-                    index=0,
+            amp_coef_radial_mode = st.radio(
+                "Radial aggregation",
+                ["All radial nodes", "Single shell radius"],
+                index=0,
+            )
+            if amp_coef_radial_mode == "Single shell radius":
+                amp_radius = st.slider(
+                    "Evaluation shell radius r [kpc]",
+                    min_value=10,
+                    max_value=300,
+                    value=50,
+                    step=10,
                 )
-                if coef_radial_mode == "At evaluation shell radius r":
-                    amp_radius = st.slider(
-                        "Evaluation shell radius r [kpc]",
-                        min_value=10, max_value=300, value=50, step=10,
+                r_lo, r_hi = get_component_radial_bounds(amp_coef_comp)
+                if amp_radius < r_lo or amp_radius > r_hi:
+                    st.caption(
+                        f"Note: {amp_coef_comp} grid spans {r_lo:.1f}–{r_hi:.1f} kpc; "
+                        f"radius clamped to boundary."
                     )
-                    r_lo, r_hi = get_multipole_radial_bounds(coef_comp)
-                    if amp_radius < r_lo or amp_radius > r_hi:
-                        st.caption(
-                            f"Note: {coef_comp} radial grid spans {r_lo:.1f}–{r_hi:.1f} kpc; "
-                            f"clamped to {np.clip(amp_radius, r_lo, r_hi):.1f} kpc."
-                        )
             else:
-                st.caption(
-                    f"{coef_comp} uses a CylSpline expansion; summing $|m|$ coefficients over the (R, z) grid."
-                )
+                amp_radius = 0
         else:
+            amp_coef_comp = ""
+            amp_coef_radial_mode = ""
             amp_radius = st.slider(
                 "Evaluation shell radius r [kpc]",
-                min_value=10, max_value=300, value=50, step=10,
+                min_value=10,
+                max_value=300,
+                value=50,
+                step=10,
             )
 
         norm_label = (
@@ -1129,6 +1157,15 @@ with st.sidebar:
         amp_normalize = st.checkbox(norm_label, value=False, key="amp_normalize")
         amp_log_y = st.checkbox("Logarithmic y-axis", value=True)
         amp_show_guide = st.checkbox("Show faint full trajectory", value=True)
+    else:
+        amp_is_power = True
+        amp_quantity = "Density"
+        amp_radius = 50
+        amp_normalize = False
+        amp_log_y = True
+        amp_show_guide = True
+        amp_coef_comp = ""
+        amp_coef_radial_mode = ""
 
     st.header("Components")
     selected_comps = st.multiselect(
@@ -1157,15 +1194,6 @@ else:
 
 run_every = frame_delay if st.session_state.playing else None
 
-is_coef_qty = amp_quantity == "Coefficient Power"
-needs_radius = (not is_coef_qty) or (
-    COMPONENTS[coef_comp][1] == "multipole"
-    and coef_radial_mode == "At evaluation shell radius r"
-)
-amp_radius_arg = float(amp_radius) if needs_radius else 0.0
-coef_comp_arg = coef_comp if is_coef_qty else ""
-coef_mode_arg = coef_radial_mode if is_coef_qty else ""
-
 
 @st.fragment(run_every=run_every)
 def render_live_plots():
@@ -1177,9 +1205,9 @@ def render_live_plots():
         if show_amp_plot:
             amp_frames = precompute_amplitude_frames(
                 tuple(selected_comps), l_min, l_max, snap_step,
-                amp_quantity, amp_radius_arg, amp_is_power,
+                amp_quantity, float(amp_radius), amp_is_power,
                 amp_normalize, amp_log_y, amp_show_guide,
-                coef_comp_arg, coef_mode_arg,
+                amp_coef_comp, amp_coef_radial_mode,
             )
         valid_indices = list(frames.keys())
         next_pos = next(
@@ -1217,9 +1245,9 @@ def render_live_plots():
         else:
             amp_png = render_amplitude_frame_png(
                 tuple(selected_comps), l_min, l_max, snap_idx,
-                amp_quantity, amp_radius_arg, amp_is_power,
+                amp_quantity, float(amp_radius), amp_is_power,
                 amp_normalize, amp_log_y, amp_show_guide,
-                coef_comp_arg, coef_mode_arg,
+                amp_coef_comp, amp_coef_radial_mode,
             )
         amp_b64 = base64.b64encode(amp_png).decode("ascii")
         st.markdown(
