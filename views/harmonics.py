@@ -148,7 +148,6 @@ def parse_multipole_phi_coefs(coef_string: str) -> tuple[np.ndarray, dict[int, n
     if data.size == 0:
         return radii_arr, {}
 
-    # Fallback if column headers did not contain explicit l=...,m=... labels
     if not col_l_indices:
         n_cols = data.shape[1]
         l_ord = 0
@@ -245,43 +244,26 @@ def density_colorbar_label(l_min: int, l_max: int) -> str:
 
 def amplitude_ylabel(
     quantity: str,
-    is_power: bool,
     normalize_by_l0: bool,
     is_cylspline_coef: bool = False,
 ) -> str:
     if quantity == "Coefficient Power":
         idx_sym = "|m|" if is_cylspline_coef else "l"
         if normalize_by_l0:
-            if is_power:
-                return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}$"
-            return rf"$\sqrt{{P_{{{idx_sym}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}}}$"
-        if is_power:
-            return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}} = \sum c^2$ $[(\mathrm{{km/s}})^4]$"
-        return rf"$\sqrt{{P_{{{idx_sym}}}^{{\mathrm{{coef}}}}}} = \sqrt{{\sum c^2}}$ $[(\mathrm{{km/s}})^2]$"
+            return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}}\;/\;P_0^{{\mathrm{{coef}}}}$"
+        return rf"$P_{{{idx_sym}}}^{{\mathrm{{coef}}}} = \sum c^2$ $[(\mathrm{{km/s}})^4]$"
 
     if normalize_by_l0:
-        if is_power:
-            return {
-                "Density": r"$P_l(\rho)\;/\;P_0(\rho)$",
-                "Acceleration": r"$P_l(\mathbf{a})\;/\;P_0(\mathbf{a})$",
-                "Potential": r"$P_l(\Phi)\;/\;P_0(\Phi)$",
-            }[quantity]
         return {
-            "Density": r"$\sqrt{P_l(\rho)\;/\;P_0(\rho)}$",
-            "Acceleration": r"$\sqrt{P_l(\mathbf{a})\;/\;P_0(\mathbf{a})}$",
-            "Potential": r"$\sqrt{P_l(\Phi)\;/\;P_0(\Phi)}$",
+            "Density": r"$P_l(\rho)\;/\;P_0(\rho)$",
+            "Acceleration": r"$P_l(\mathbf{a})\;/\;P_0(\mathbf{a})$",
+            "Potential": r"$P_l(\Phi)\;/\;P_0(\Phi)$",
         }[quantity]
 
-    if is_power:
-        return {
-            "Density": r"$P_l(\rho)$ $[M_\odot^2\,\mathrm{kpc}^{-6}]$",
-            "Acceleration": r"$P_l(\mathbf{a})$ $[(\mathrm{km/s})^4\,\mathrm{kpc}^{-2}]$",
-            "Potential": r"$P_l(\Phi)$ $[(\mathrm{km/s})^4]$",
-        }[quantity]
     return {
-        "Density": r"$\sqrt{P_l(\rho)}$ $[M_\odot\,\mathrm{kpc}^{-3}]$",
-        "Acceleration": r"$\sqrt{P_l(\mathbf{a})}$ $[(\mathrm{km/s})^2\,\mathrm{kpc}^{-1}]$",
-        "Potential": r"$\sqrt{P_l(\Phi)}$ $[(\mathrm{km/s})^2]$",
+        "Density": r"$P_l(\rho)$ $[M_\odot^2\,\mathrm{kpc}^{-6}]$",
+        "Acceleration": r"$P_l(\mathbf{a})$ $[(\mathrm{km/s})^4\,\mathrm{kpc}^{-2}]$",
+        "Potential": r"$P_l(\Phi)$ $[(\mathrm{km/s})^4]$",
     }[quantity]
 
 
@@ -336,8 +318,17 @@ def get_component_radial_bounds(comp_name: str) -> tuple[float, float]:
 
 
 @st.cache_data
-def build_sphere_quadrature(radius_kpc: float, n_theta: int = 14, n_phi: int = 28):
-    """Gauss-Legendre x uniform-phi nodes and normalized weights on a sphere of radius `radius_kpc`."""
+def build_radial_sphere_quadrature(
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
+    n_r: int = 16,
+    n_theta: int = 14,
+    n_phi: int = 28,
+):
+    """3-D quadrature nodes and normalized weights on a single shell (r_min == r_max)
+    or spherical annulus [r_min, r_max] with volume (r^2 dr) or log-radial (d ln r) weighting.
+    """
     mu, w_mu = np.polynomial.legendre.leggauss(n_theta)
     sin_theta = np.sqrt(np.maximum(0.0, 1.0 - mu**2))
     phi = np.linspace(0.0, 2.0 * np.pi, n_phi, endpoint=False)
@@ -345,12 +336,30 @@ def build_sphere_quadrature(radius_kpc: float, n_theta: int = 14, n_phi: int = 2
     sin_th_2d, phi_2d = np.meshgrid(sin_theta, phi, indexing="ij")
     mu_2d = np.broadcast_to(mu[:, None], sin_th_2d.shape)
 
-    xyz = np.column_stack([
-        (radius_kpc * sin_th_2d * np.cos(phi_2d)).ravel(),
-        (radius_kpc * sin_th_2d * np.sin(phi_2d)).ravel(),
-        (radius_kpc * mu_2d).ravel(),
+    unit_xyz = np.column_stack([
+        (sin_th_2d * np.cos(phi_2d)).ravel(),
+        (sin_th_2d * np.sin(phi_2d)).ravel(),
+        mu_2d.ravel(),
     ])
-    weights = np.repeat(w_mu / (2.0 * n_phi), n_phi)
+    w_ang = np.repeat(w_mu / (2.0 * n_phi), n_phi)
+
+    if r_max <= r_min:
+        return r_min * unit_xyz, w_ang
+
+    t_nodes, t_weights = np.polynomial.legendre.leggauss(n_r)
+    u_lo, u_hi = np.log(r_min), np.log(r_max)
+    u_nodes = 0.5 * (u_hi - u_lo) * t_nodes + 0.5 * (u_hi + u_lo)
+    u_weights = 0.5 * (u_hi - u_lo) * t_weights
+    radii = np.exp(u_nodes)
+
+    if radial_weight.startswith("Volume"):
+        r_weights = u_weights * (radii ** 3)
+    else:
+        r_weights = u_weights
+    r_weights = r_weights / np.sum(r_weights)
+
+    xyz = (radii[:, None, None] * unit_xyz[None, :, :]).reshape(-1, 3)
+    weights = np.outer(r_weights, w_ang).ravel()
     return xyz, weights
 
 
@@ -373,13 +382,15 @@ def compute_harmonic_power(
     l_min: int,
     l_max: int,
     quantity: str,
-    radius_kpc: float,
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
 ) -> tuple[dict[int, np.ndarray], np.ndarray]:
-    """Compute shell-averaged power P_l(r, t) for l in [l_min, l_max] plus monopole P_0(r, t)."""
+    """Compute harmonic power P_l(t) over a shell or radial band [r_min, r_max] plus P_0(t)."""
     _, times_agama, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
-    xyz, weights = build_sphere_quadrature(radius_kpc)
+    xyz, weights = build_radial_sphere_quadrature(r_min, r_max, radial_weight)
 
     needed_orders = sorted(set(range(max(0, l_min - 1), l_max + 1)) | {0})
     pots = {
@@ -498,34 +509,34 @@ def get_amplitude_series(
     l_min: int,
     l_max: int,
     quantity: str,
-    radius_kpc: float,
-    is_power: bool,
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
     normalize_by_l0: bool,
     coef_comp: str,
     coef_radial_mode: str,
 ) -> dict[int, np.ndarray]:
     if quantity == "Coefficient Power":
         raw_power, p0 = compute_coefficient_power(
-            coef_comp, l_min, l_max, coef_radial_mode, radius_kpc
+            coef_comp, l_min, l_max, coef_radial_mode, r_min
         )
     else:
         raw_power, p0 = compute_harmonic_power(
-            selected_comps, l_min, l_max, quantity, radius_kpc
+            selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight
         )
+    if not normalize_by_l0:
+        return raw_power
     safe_p0 = np.where(p0 > 0, p0, np.nan)
-    series: dict[int, np.ndarray] = {}
-    for l_ord, arr in raw_power.items():
-        vals = arr / safe_p0 if normalize_by_l0 else arr
-        series[l_ord] = vals if is_power else np.sqrt(np.maximum(0.0, vals))
-    return series
+    return {l_ord: arr / safe_p0 for l_ord, arr in raw_power.items()}
 
 
 def _init_amplitude_figure(
     time_gyr: np.ndarray,
     amp_series: dict[int, np.ndarray],
     quantity: str,
-    radius_kpc: float,
-    is_power: bool,
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
@@ -589,26 +600,28 @@ def _init_amplitude_figure(
 
     ax.grid(True, which="major", ls=":", alpha=0.25)
     ax.set_xlabel("Time [Gyr]")
-    ax.set_ylabel(amplitude_ylabel(quantity, is_power, normalize_by_l0, is_cylspline_coef))
+    ax.set_ylabel(amplitude_ylabel(quantity, normalize_by_l0, is_cylspline_coef))
 
     idx_sym = "|m|" if is_cylspline_coef else "l"
-    metric_name = rf"Power $P_{{{idx_sym}}}$" if is_power else rf"RMS Amplitude $\sqrt{{P_{{{idx_sym}}}}}$"
-    norm_tag = (
-        rf" (normalized to ${idx_sym} = 0$)" if normalize_by_l0 else ""
-    )
+    norm_tag = rf" (normalized to ${idx_sym} = 0$)" if normalize_by_l0 else ""
 
     if is_coef_mode:
         if coef_radial_mode == "Single shell radius":
             loc_tag = (
-                f"at $R = {radius_kpc:.0f}$ kpc, $z \\approx 0$"
+                f"at $R = {r_min:.0f}$ kpc, $z \\approx 0$"
                 if is_cylspline_coef
-                else f"at $r = {radius_kpc:.0f}$ kpc"
+                else f"at $r = {r_min:.0f}$ kpc"
             )
         else:
             loc_tag = "(summed over $R, z$ grid)" if is_cylspline_coef else "(summed over radial grid)"
-        ax.set_title(f"{coef_comp} Coefficient {metric_name} {loc_tag}{norm_tag}")
+        ax.set_title(f"{coef_comp} Coefficient Power $P_{{{idx_sym}}}$ {loc_tag}{norm_tag}")
     else:
-        ax.set_title(f"Harmonic {quantity} {metric_name} at $r = {radius_kpc:.0f}$ kpc{norm_tag}")
+        if r_max <= r_min:
+            loc_tag = f"at $r = {r_min:.0f}$ kpc"
+        else:
+            w_tag = "volume-weighted" if radial_weight.startswith("Volume") else "log-radial"
+            loc_tag = f"($r = {r_min:.0f}$–${r_max:.0f}$ kpc, {w_tag})"
+        ax.set_title(f"Harmonic {quantity} Power $P_l$ {loc_tag}{norm_tag}")
 
     ax.legend(
         loc="upper left",
@@ -635,8 +648,9 @@ def render_amplitude_frame_png(
     l_max: int,
     snap_idx: int,
     quantity: str,
-    radius_kpc: float,
-    is_power: bool,
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
@@ -647,12 +661,12 @@ def render_amplitude_frame_png(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     amp_series = get_amplitude_series(
-        selected_comps, l_min, l_max, quantity, radius_kpc, is_power,
+        selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight,
         normalize_by_l0, coef_comp, coef_radial_mode,
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
-        time_gyr, amp_series, quantity, radius_kpc, is_power, normalize_by_l0,
-        log_y, show_guide, coef_comp, coef_radial_mode,
+        time_gyr, amp_series, quantity, r_min, r_max, radial_weight,
+        normalize_by_l0, log_y, show_guide, coef_comp, coef_radial_mode,
     )
     _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, snap_idx)
 
@@ -669,8 +683,9 @@ def precompute_amplitude_frames(
     l_max: int,
     snap_step: int,
     quantity: str,
-    radius_kpc: float,
-    is_power: bool,
+    r_min: float,
+    r_max: float,
+    radial_weight: str,
     normalize_by_l0: bool,
     log_y: bool,
     show_guide: bool,
@@ -681,12 +696,12 @@ def precompute_amplitude_frames(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     amp_series = get_amplitude_series(
-        selected_comps, l_min, l_max, quantity, radius_kpc, is_power,
+        selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight,
         normalize_by_l0, coef_comp, coef_radial_mode,
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
-        time_gyr, amp_series, quantity, radius_kpc, is_power, normalize_by_l0,
-        log_y, show_guide, coef_comp, coef_radial_mode,
+        time_gyr, amp_series, quantity, r_min, r_max, radial_weight,
+        normalize_by_l0, log_y, show_guide, coef_comp, coef_radial_mode,
     )
 
     indices = list(range(0, len(time_gyr), snap_step))
@@ -1078,7 +1093,7 @@ with st.sidebar:
     st.header("Harmonic Controls")
     st.caption(
         r"Select the spherical harmonic range $l \in [l_{\min}, l_{\max}]$ "
-        #r"(or azimuthal orders $|m|$ for the MW Disk)."
+        # r"(or azimuthal orders $|m|$ for the MW Disk)."
     )
     l_min, l_max = st.slider(
         "(Drag both ends to the same value for an isolated harmonic)",
@@ -1096,18 +1111,26 @@ with st.sidebar:
             f"Perturbation sum **l = {l_min}..{l_max}** (monopole excluded; signed density scale)."
         )
 
+    st.header("Components")
+    selected_comps = st.multiselect(
+        "Galactic components",
+        options=list(COMPONENTS.keys()),
+        default=["MW Halo", "MW Disk", "MW Bulge", "LMC Halo"],
+    )
+
+    st.header("Viewing Plane & Grid")
+    plane = st.selectbox("Cross-section plane", ["Y–Z (edge-on)", "X–Y (face-on)", "X–Z (edge-on)"])
+    slice_offset = st.slider("Slice offset [kpc]", -50.0, 50.0, 10.0, step=5.0)
+    box_half = st.slider("Half-box size [kpc]", 50, 400, 400, step=50)
+    n_grid = st.select_slider("Grid resolution", options=[101, 151, 201, 301], value=151)
+    show_orbit = st.checkbox("Overlay LMC orbit", value=True)
+
     st.header("Harmonic Amplitude Plot")
-    show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=False)
+    show_amp_plot = st.checkbox("Show harmonic amplitude vs. time", value=True)
     if show_amp_plot:
-        amp_metric = st.radio(
-            "Amplitude metric",
-            [r"Power ($P_l$)", r"RMS amplitude ($\sqrt{P_l}$)"],
-            index=0,
-        )
-        amp_is_power = amp_metric.startswith("Power")
         amp_quantity = st.selectbox(
             "Amplitude quantity",
-            ["Density", "Acceleration", "Potential", "Coefficient Power"],
+            ["Coefficient Power", "Density", "Acceleration", "Potential"],
             index=0,
         )
 
@@ -1122,64 +1145,66 @@ with st.sidebar:
                 ["All radial nodes", "Single shell radius"],
                 index=0,
             )
+            amp_radial_weight = ""
             if amp_coef_radial_mode == "Single shell radius":
-                amp_radius = st.slider(
+                amp_r_single = st.slider(
                     "Evaluation shell radius r [kpc]",
                     min_value=10,
                     max_value=300,
                     value=50,
                     step=10,
                 )
+                amp_r_min = float(amp_r_single)
+                amp_r_max = float(amp_r_single)
                 r_lo, r_hi = get_component_radial_bounds(amp_coef_comp)
-                if amp_radius < r_lo or amp_radius > r_hi:
+                if amp_r_single < r_lo or amp_r_single > r_hi:
                     st.caption(
                         f"Note: {amp_coef_comp} grid spans {r_lo:.1f}–{r_hi:.1f} kpc; "
                         f"radius clamped to boundary."
                     )
             else:
-                amp_radius = 0
+                amp_r_min = 0.0
+                amp_r_max = 0.0
         else:
             amp_coef_comp = ""
             amp_coef_radial_mode = ""
-            amp_radius = st.slider(
-                "Evaluation shell radius r [kpc]",
+            r_min_sel, r_max_sel = st.slider(
+                "Evaluation radius range r [kpc]",
                 min_value=10,
                 max_value=300,
-                value=50,
+                value=(30, 150),
                 step=10,
+                help="Drag both ends to the same value to evaluate on a single spherical shell.",
             )
+            amp_r_min = float(r_min_sel)
+            amp_r_max = float(r_max_sel)
+            if r_min_sel == r_max_sel:
+                st.caption(f"Single spherical shell at **r = {r_min_sel} kpc**.")
+                amp_radial_weight = "Single shell"
+            else:
+                amp_radial_weight = st.radio(
+                    "Radial weighting",
+                    ["Volume-weighted (r² dr)", "Log-radial (d ln r)"],
+                    index=0,
+                )
 
-        norm_label = (
-            r"Normalize by monopole ($P_l / P_0$)"
-            if amp_is_power
-            else r"Normalize by monopole ($\sqrt{P_l / P_0}$)"
+        amp_normalize = st.checkbox(
+            r"Normalize by monopole ($P_l / P_0$)",
+            value=False,
+            key="amp_normalize",
         )
-        amp_normalize = st.checkbox(norm_label, value=False, key="amp_normalize")
         amp_log_y = st.checkbox("Logarithmic y-axis", value=True)
         amp_show_guide = st.checkbox("Show faint full trajectory", value=True)
     else:
-        amp_is_power = True
-        amp_quantity = "Density"
-        amp_radius = 50
+        amp_quantity = "Coefficient Power"
+        amp_r_min = 0.0
+        amp_r_max = 0.0
+        amp_radial_weight = ""
         amp_normalize = False
         amp_log_y = True
         amp_show_guide = True
-        amp_coef_comp = ""
-        amp_coef_radial_mode = ""
-
-    st.header("Components")
-    selected_comps = st.multiselect(
-        "Galactic components",
-        options=list(COMPONENTS.keys()),
-        default=["MW Halo", "MW Disk", "MW Bulge", "LMC Halo"],
-    )
-
-    st.header("Viewing Plane & Grid")
-    plane = st.selectbox("Cross-section plane", ["Y–Z (edge-on)", "X–Y (face-on)", "X–Z (edge-on)"])
-    slice_offset = st.slider("Slice offset [kpc]", -50.0, 50.0, 10.0, step=5.0)
-    box_half = st.slider("Half-box size [kpc]", 50, 400, 400, step=50)
-    n_grid = st.select_slider("Grid resolution", options=[101, 151, 201, 301], value=151)
-    show_orbit = st.checkbox("Overlay LMC orbit", value=True)
+        amp_coef_comp = "MW Halo"
+        amp_coef_radial_mode = "All radial nodes"
 
 if not selected_comps:
     st.warning("Select at least one galactic component in the sidebar.")
@@ -1205,7 +1230,7 @@ def render_live_plots():
         if show_amp_plot:
             amp_frames = precompute_amplitude_frames(
                 tuple(selected_comps), l_min, l_max, snap_step,
-                amp_quantity, float(amp_radius), amp_is_power,
+                amp_quantity, amp_r_min, amp_r_max, amp_radial_weight,
                 amp_normalize, amp_log_y, amp_show_guide,
                 amp_coef_comp, amp_coef_radial_mode,
             )
@@ -1245,7 +1270,7 @@ def render_live_plots():
         else:
             amp_png = render_amplitude_frame_png(
                 tuple(selected_comps), l_min, l_max, snap_idx,
-                amp_quantity, float(amp_radius), amp_is_power,
+                amp_quantity, amp_r_min, amp_r_max, amp_radial_weight,
                 amp_normalize, amp_log_y, amp_show_guide,
                 amp_coef_comp, amp_coef_radial_mode,
             )
