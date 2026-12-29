@@ -1102,17 +1102,16 @@ with st.sidebar:
     lock_scale = st.checkbox("Lock color scale across time", value=True)
 
     st.header("Harmonic Controls")
-    st.caption(r"Toggle any combination of spherical harmonics $l \in \{0, \dots, 6\}$.")
     selected_l_raw = st.pills(
         "Active harmonics l",
         options=ALL_L,
         selection_mode="multi",
         key="selected_l",
+        help=r"Toggle any combination of spherical harmonics $l \in \{0, \dots, 6\}$."
     )
-    p1, p2, p3 = st.columns(3)
+    p1, p2 = st.columns(2)
     p1.button("All", on_click=set_selected_l, args=(ALL_L,), width="stretch")
-    p2.button("1–6", on_click=set_selected_l, args=(ALL_L[1:],), width="stretch")
-    p3.button("Clear", on_click=set_selected_l, args=([],), width="stretch")
+    p2.button("Clear", on_click=set_selected_l, args=([],), width="stretch")
 
     selected_l = tuple(sorted(selected_l_raw or []))
     if not selected_l:
