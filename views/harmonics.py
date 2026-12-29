@@ -20,6 +20,7 @@ st.title("MW-LMC Basis Function Expansion")
 ORBIT_FILE = "datos/MW_LMC_orbits_iso.txt"
 SIM_ID = 223
 LMAX_FILE = 6
+ALL_L = list(range(LMAX_FILE + 1))
 GYR_TO_AGAMA = 1.0227
 
 COMPONENTS = {
@@ -38,6 +39,29 @@ HARMONIC_COLORS = {
     5: "#ff9f43",
     6: "#54a0ff",
 }
+
+
+def harmonic_cumulative_weights(selected_l: tuple[int, ...]) -> list[tuple[int, int]]:
+    """Return minimal (order, sign) pairs such that sum_{l in S} f_l = sum sign * F_order."""
+    s = set(selected_l)
+    weights: list[tuple[int, int]] = []
+    for k in range(max(s) + 1):
+        w = (1 if k in s else 0) - (1 if (k + 1) in s else 0)
+        if w != 0:
+            weights.append((k, w))
+    return weights
+
+
+def is_contiguous(selected_l: tuple[int, ...]) -> bool:
+    return len(selected_l) > 1 and selected_l == tuple(range(selected_l[0], selected_l[-1] + 1))
+
+
+def format_l_selection(selected_l: tuple[int, ...]) -> str:
+    if len(selected_l) == 1:
+        return "l = 0 (monopole)" if selected_l[0] == 0 else f"Isolated l = {selected_l[0]}"
+    if is_contiguous(selected_l):
+        return f"l = {selected_l[0]}..{selected_l[-1]}"
+    return "l = " + ", ".join(str(x) for x in selected_l)
 
 
 def truncate_multipole_coef(coef_string: str, lmax_new: int) -> str:
@@ -97,14 +121,7 @@ def truncate_cylspline_coef(coef_string: str, mmax_new: int) -> str:
 
 
 def parse_multipole_phi_coefs(coef_string: str) -> tuple[np.ndarray, dict[int, np.ndarray]]:
-    """Parse the #Phi coefficient table from an Agama Multipole text block.
-
-    Returns
-    -------
-    radii : np.ndarray, shape (Nr,)
-    coefs_by_l : dict[int, np.ndarray]
-        Mapping l -> array of shape (Nr, n_m) containing Phi_{l,m}(r).
-    """
+    """Parse the #Phi coefficient table from an Agama Multipole text block."""
     in_coefs = False
     col_l_indices: dict[int, list[int]] = {}
     radii: list[float] = []
@@ -164,15 +181,7 @@ def parse_multipole_phi_coefs(coef_string: str) -> tuple[np.ndarray, dict[int, n
 def parse_cylspline_phi_coefs(
     coef_string: str,
 ) -> tuple[np.ndarray, np.ndarray, dict[int, list[np.ndarray]]]:
-    """Parse the #Phi coefficient blocks from an Agama CylSpline text block.
-
-    Returns
-    -------
-    R_vals : np.ndarray, shape (NR,)
-    z_vals : np.ndarray, shape (Nz,)
-    blocks_by_abs_m : dict[int, list[np.ndarray]]
-        Mapping |m| -> list of 2-D arrays of shape (Nz, NR) for +m and -m.
-    """
+    """Parse the #Phi coefficient blocks from an Agama CylSpline text block."""
     in_coefs = False
     current_m: int | None = None
     R_vals: list[float] = []
@@ -234,12 +243,18 @@ def parse_cylspline_phi_coefs(
     )
 
 
-def density_colorbar_label(l_min: int, l_max: int) -> str:
-    if l_min == 0:
+def density_colorbar_label(selected_l: tuple[int, ...]) -> str:
+    if 0 in selected_l:
         return r"$\log_{10}(\rho)$ $[M_\odot\,\mathrm{kpc}^{-3}]$"
-    if l_min == l_max:
-        return rf"$\rho_{{{l_min}}}$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
-    return rf"$\sum_{{l={l_min}}}^{{{l_max}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+    if len(selected_l) == 1:
+        return rf"$\rho_{{{selected_l[0]}}}$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+    if is_contiguous(selected_l):
+        return rf"$\sum_{{l={selected_l[0]}}}^{{{selected_l[-1]}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+    if len(selected_l) <= 3:
+        terms = " + ".join(rf"\rho_{{{x}}}" for x in selected_l)
+        return rf"${terms}$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
+    joined = ",".join(str(x) for x in selected_l)
+    return rf"$\sum_{{l={joined}}} \rho_l$ $[M_\odot\,\mathrm{{kpc}}^{{-3}}]$"
 
 
 def amplitude_ylabel(
@@ -379,36 +394,41 @@ def _weighted_power(field: np.ndarray, weights: np.ndarray) -> float:
 @st.cache_data(show_spinner="Computing harmonic power over time...", max_entries=24)
 def compute_harmonic_power(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     quantity: str,
     r_min: float,
     r_max: float,
     radial_weight: str,
 ) -> tuple[dict[int, np.ndarray], np.ndarray]:
-    """Compute harmonic power P_l(t) over a shell or radial band [r_min, r_max] plus P_0(t)."""
+    """Compute harmonic power P_l(t) for each l in `selected_l` plus monopole P_0(t)."""
     _, times_agama, _, _ = load_orbit_and_groups(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     xyz, weights = build_radial_sphere_quadrature(r_min, r_max, radial_weight)
 
-    needed_orders = sorted(set(range(max(0, l_min - 1), l_max + 1)) | {0})
+    needed_orders = {0}
+    for l_ord in selected_l:
+        needed_orders.add(l_ord)
+        if l_ord > 0:
+            needed_orders.add(l_ord - 1)
+    needed_orders_sorted = sorted(needed_orders)
+
     pots = {
         ord_: build_combined_potential(list(selected_comps), ord_)
-        for ord_ in needed_orders
+        for ord_ in needed_orders_sorted
     }
 
     n_snaps = len(times_agama)
-    power = {l_ord: np.empty(n_snaps, dtype=float) for l_ord in range(l_min, l_max + 1)}
+    power = {l_ord: np.empty(n_snaps, dtype=float) for l_ord in selected_l}
     p0 = np.empty(n_snaps, dtype=float)
 
     for i, t_val in enumerate(times_agama):
         cum = {
             ord_: _eval_field(pots[ord_], xyz, t_val, quantity)
-            for ord_ in needed_orders
+            for ord_ in needed_orders_sorted
         }
         p0[i] = _weighted_power(cum[0], weights)
-        for l_ord in range(l_min, l_max + 1):
+        for l_ord in selected_l:
             if l_ord == 0:
                 power[0][i] = p0[i]
             else:
@@ -433,8 +453,7 @@ def _interp_multipole_row(radii: np.ndarray, cols: np.ndarray, radius_kpc: float
 @st.cache_data(show_spinner="Reading BFE coefficient power over time...", max_entries=24)
 def compute_coefficient_power(
     comp_name: str,
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     radial_mode: str,
     radius_kpc: float,
 ) -> tuple[dict[int, np.ndarray], np.ndarray]:
@@ -445,7 +464,7 @@ def compute_coefficient_power(
     )
 
     n_snaps = len(snap_groups)
-    power = {ord_: np.zeros(n_snaps, dtype=float) for ord_ in range(l_min, l_max + 1)}
+    power = {ord_: np.zeros(n_snaps, dtype=float) for ord_ in selected_l}
     p0 = np.zeros(n_snaps, dtype=float)
     use_single_r = radial_mode == "Single shell radius"
 
@@ -464,7 +483,7 @@ def compute_coefficient_power(
                     )
                     p0[i] = float(np.sum(c0 * c0))
 
-                for l_ord in range(l_min, l_max + 1):
+                for l_ord in selected_l:
                     if l_ord == 0:
                         power[0][i] = p0[i]
                     elif l_ord in coefs_by_l and radii.size > 0:
@@ -495,7 +514,7 @@ def compute_coefficient_power(
 
                 if 0 in blocks_by_m:
                     p0[i] = _block_power(blocks_by_m[0])
-                for m_ord in range(l_min, l_max + 1):
+                for m_ord in selected_l:
                     if m_ord == 0:
                         power[0][i] = p0[i]
                     elif m_ord in blocks_by_m:
@@ -506,8 +525,7 @@ def compute_coefficient_power(
 
 def get_amplitude_series(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     quantity: str,
     r_min: float,
     r_max: float,
@@ -518,11 +536,11 @@ def get_amplitude_series(
 ) -> dict[int, np.ndarray]:
     if quantity == "Coefficient Power":
         raw_power, p0 = compute_coefficient_power(
-            coef_comp, l_min, l_max, coef_radial_mode, r_min
+            coef_comp, selected_l, coef_radial_mode, r_min
         )
     else:
         raw_power, p0 = compute_harmonic_power(
-            selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight
+            selected_comps, selected_l, quantity, r_min, r_max, radial_weight
         )
     if not normalize_by_l0:
         return raw_power
@@ -644,8 +662,7 @@ def _update_amplitude_artists(time_gyr, plot_series, lines, dots, cursor, idx: i
 @st.cache_data(show_spinner=False, max_entries=120)
 def render_amplitude_frame_png(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     snap_idx: int,
     quantity: str,
     r_min: float,
@@ -661,7 +678,7 @@ def render_amplitude_frame_png(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     amp_series = get_amplitude_series(
-        selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight,
+        selected_comps, selected_l, quantity, r_min, r_max, radial_weight,
         normalize_by_l0, coef_comp, coef_radial_mode,
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
@@ -679,8 +696,7 @@ def render_amplitude_frame_png(
 @st.cache_data(show_spinner="Pre-rendering amplitude frames...", max_entries=8)
 def precompute_amplitude_frames(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     snap_step: int,
     quantity: str,
     r_min: float,
@@ -696,7 +712,7 @@ def precompute_amplitude_frames(
         ORBIT_FILE, SIM_ID, COMPONENTS["MW Halo"][0]
     )
     amp_series = get_amplitude_series(
-        selected_comps, l_min, l_max, quantity, r_min, r_max, radial_weight,
+        selected_comps, selected_l, quantity, r_min, r_max, radial_weight,
         normalize_by_l0, coef_comp, coef_radial_mode,
     )
     fig, plot_series, lines, dots, cursor = _init_amplitude_figure(
@@ -719,8 +735,7 @@ def precompute_amplitude_frames(
 @st.cache_data(show_spinner=False, max_entries=120)
 def render_frame_png(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     snap_idx: int,
     plane: str,
     slice_offset: float,
@@ -736,7 +751,7 @@ def render_frame_png(
         plane, slice_offset, box_half, n_grid
     )
     log_acc, den, mode_label, is_signed = evaluate_snapshot(
-        list(selected_comps), l_min, l_max, times_agama[snap_idx], xyz, n_grid
+        list(selected_comps), selected_l, times_agama[snap_idx], xyz, n_grid
     )
 
     fig, ax = plt.subplots(
@@ -771,7 +786,7 @@ def render_frame_png(
             log_den, origin="lower", extent=extent, cmap="cubehelix", vmin=vmin_d, vmax=vmax_d
         )
     cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-    cb1.set_label(density_colorbar_label(l_min, l_max))
+    cb1.set_label(density_colorbar_label(selected_l))
     ax[1].set_title(f"Density | {mode_label}")
 
     path = lmc_traj[: snap_idx + 1]
@@ -807,8 +822,7 @@ def render_frame_png(
 @st.cache_data(show_spinner="Pre-rendering animation frames...", max_entries=8)
 def precompute_frames(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     snap_step: int,
     plane: str,
     slice_offset: float,
@@ -827,7 +841,7 @@ def precompute_frames(
     indices = list(range(0, len(time_gyr), snap_step))
 
     log_acc0, den0, mode_label, is_signed = evaluate_snapshot(
-        list(selected_comps), l_min, l_max, times_agama[indices[0]], xyz, n_grid
+        list(selected_comps), selected_l, times_agama[indices[0]], xyz, n_grid
     )
 
     if locked_limits is not None:
@@ -861,7 +875,7 @@ def precompute_frames(
             log_den0, origin="lower", extent=extent, cmap="cubehelix", vmin=vmin_d, vmax=vmax_d
         )
     cb1 = fig.colorbar(im1, ax=ax[1], shrink=0.88, pad=0.02)
-    cb1.set_label(density_colorbar_label(l_min, l_max))
+    cb1.set_label(density_colorbar_label(selected_l))
     ax[1].set_title(f"Density | {mode_label}")
 
     trails, stars, texts = [], [], []
@@ -891,7 +905,7 @@ def precompute_frames(
             log_acc, den = log_acc0, den0
         else:
             log_acc, den, _, _ = evaluate_snapshot(
-                list(selected_comps), l_min, l_max, times_agama[idx], xyz, n_grid
+                list(selected_comps), selected_l, times_agama[idx], xyz, n_grid
             )
 
         im0.set_data(log_acc)
@@ -988,30 +1002,22 @@ def build_grid_and_plane(plane: str, slice_offset: float, box_half: int, n_grid:
 
 def evaluate_snapshot(
     selected_comps: list[str],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     t_val: float,
     xyz: np.ndarray,
     n_grid: int,
 ):
-    is_signed = l_min >= 1
+    is_signed = 0 not in selected_l
+    den_flat = np.zeros(xyz.shape[0], dtype=float)
+    acc_vec = np.zeros((xyz.shape[0], 3), dtype=float)
 
-    if l_min == 0:
-        pot = build_combined_potential(selected_comps, l_max)
-        den = pot.density(xyz, t=t_val).reshape(n_grid, n_grid).T
-        acc_vec = pot.force(xyz, t=t_val)
-    else:
-        pot_hi = build_combined_potential(selected_comps, l_max)
-        pot_lo = build_combined_potential(selected_comps, l_min - 1)
-        den = (
-            pot_hi.density(xyz, t=t_val) - pot_lo.density(xyz, t=t_val)
-        ).reshape(n_grid, n_grid).T
-        acc_vec = pot_hi.force(xyz, t=t_val) - pot_lo.force(xyz, t=t_val)
+    for order, sign in harmonic_cumulative_weights(selected_l):
+        pot = build_combined_potential(selected_comps, order)
+        den_flat += sign * pot.density(xyz, t=t_val)
+        acc_vec += sign * pot.force(xyz, t=t_val)
 
-    if l_min == l_max:
-        mode_label = "l = 0 (monopole)" if l_min == 0 else f"Isolated l = {l_min}"
-    else:
-        mode_label = f"l = {l_min}..{l_max}"
+    den = den_flat.reshape(n_grid, n_grid).T
+    mode_label = format_l_selection(selected_l)
 
     acc_mag = np.linalg.norm(acc_vec, axis=1).reshape(n_grid, n_grid).T
     log_acc = np.log10(np.where(acc_mag > 0, acc_mag, np.nan))
@@ -1021,8 +1027,7 @@ def evaluate_snapshot(
 @st.cache_data(show_spinner=False)
 def get_locked_color_limits(
     selected_comps: tuple[str, ...],
-    l_min: int,
-    l_max: int,
+    selected_l: tuple[int, ...],
     plane: str,
     slice_offset: float,
     box_half: int,
@@ -1036,11 +1041,11 @@ def get_locked_color_limits(
     sample_idxs = sorted({0, len(times_agama_arr) // 2, len(times_agama_arr) - 1})
 
     acc_samples, den_samples = [], []
-    is_signed = l_min >= 1
+    is_signed = 0 not in selected_l
 
     for idx in sample_idxs:
         log_acc, den, _, _ = evaluate_snapshot(
-            list(selected_comps), l_min, l_max, times_agama_arr[idx], xyz, n_grid
+            list(selected_comps), selected_l, times_agama_arr[idx], xyz, n_grid
         )
         acc_samples.append(log_acc)
         den_samples.append(den if is_signed else np.log10(np.where(den > 0, den, np.nan)))
@@ -1063,6 +1068,8 @@ if "playing" not in st.session_state:
     st.session_state.playing = False
 if "snap_idx" not in st.session_state:
     st.session_state.snap_idx = 0
+if "selected_l" not in st.session_state:
+    st.session_state.selected_l = list(ALL_L)
 
 
 def start_playing():
@@ -1078,6 +1085,10 @@ def reset_playback():
     st.session_state.snap_idx = 0
 
 
+def set_selected_l(values: list[int]):
+    st.session_state.selected_l = list(values)
+
+
 # Sidebar controls
 with st.sidebar:
     st.header("Playback")
@@ -1091,24 +1102,32 @@ with st.sidebar:
     lock_scale = st.checkbox("Lock color scale across time", value=True)
 
     st.header("Harmonic Controls")
-    st.caption(
-        r"Select the spherical harmonic range $l \in [l_{\min}, l_{\max}]$ "
-        # r"(or azimuthal orders $|m|$ for the MW Disk)."
+    st.caption(r"Toggle any combination of spherical harmonics $l \in \{0, \dots, 6\}$.")
+    selected_l_raw = st.pills(
+        "Active harmonics l",
+        options=ALL_L,
+        selection_mode="multi",
+        key="selected_l",
     )
-    l_min, l_max = st.slider(
-        "(Drag both ends to the same value for an isolated harmonic)",
-        min_value=0,
-        max_value=LMAX_FILE,
-        value=(0, LMAX_FILE),
-        step=1,
-    )
-    if l_min == l_max:
-        st.caption(f"Isolated harmonic **l = {l_min}**.")
-    elif l_min == 0:
-        st.caption(f"Cumulative expansion **l = 0..{l_max}**.")
+    p1, p2, p3 = st.columns(3)
+    p1.button("All", on_click=set_selected_l, args=(ALL_L,), width="stretch")
+    p2.button("1–6", on_click=set_selected_l, args=(ALL_L[1:],), width="stretch")
+    p3.button("Clear", on_click=set_selected_l, args=([],), width="stretch")
+
+    selected_l = tuple(sorted(selected_l_raw or []))
+    if not selected_l:
+        st.caption("No harmonics selected.")
+    elif len(selected_l) == 1:
+        if selected_l[0] == 0:
+            st.caption("Isolated harmonic **l = 0** (monopole).")
+        else:
+            st.caption(f"Isolated harmonic **l = {selected_l[0]}** (signed density scale).")
+    elif 0 in selected_l:
+        st.caption(f"Active harmonics: **{format_l_selection(selected_l)}**.")
     else:
         st.caption(
-            f"Perturbation sum **l = {l_min}..{l_max}** (monopole excluded; signed density scale)."
+            f"Perturbation sum **{format_l_selection(selected_l)}** "
+            "(monopole excluded; signed density scale)."
         )
 
     st.header("Components")
@@ -1206,13 +1225,17 @@ with st.sidebar:
         amp_coef_comp = "MW Halo"
         amp_coef_radial_mode = "All radial nodes"
 
+if not selected_l:
+    st.warning("Select at least one harmonic order l in the sidebar.")
+    st.stop()
+
 if not selected_comps:
     st.warning("Select at least one galactic component in the sidebar.")
     st.stop()
 
 if lock_scale:
     locked_limits = get_locked_color_limits(
-        tuple(selected_comps), l_min, l_max, plane, slice_offset, box_half, n_grid
+        tuple(selected_comps), selected_l, plane, slice_offset, box_half, n_grid
     )
 else:
     locked_limits = None
@@ -1224,12 +1247,12 @@ run_every = frame_delay if st.session_state.playing else None
 def render_live_plots():
     if st.session_state.playing:
         frames = precompute_frames(
-            tuple(selected_comps), l_min, l_max, snap_step,
+            tuple(selected_comps), selected_l, snap_step,
             plane, slice_offset, box_half, n_grid, show_orbit, locked_limits,
         )
         if show_amp_plot:
             amp_frames = precompute_amplitude_frames(
-                tuple(selected_comps), l_min, l_max, snap_step,
+                tuple(selected_comps), selected_l, snap_step,
                 amp_quantity, amp_r_min, amp_r_max, amp_radial_weight,
                 amp_normalize, amp_log_y, amp_show_guide,
                 amp_coef_comp, amp_coef_radial_mode,
@@ -1254,7 +1277,7 @@ def render_live_plots():
         png_bytes = frames[snap_idx]
     else:
         png_bytes = render_frame_png(
-            tuple(selected_comps), l_min, l_max, snap_idx,
+            tuple(selected_comps), selected_l, snap_idx,
             plane, slice_offset, box_half, n_grid, show_orbit, locked_limits,
         )
 
@@ -1269,7 +1292,7 @@ def render_live_plots():
             amp_png = amp_frames[snap_idx]
         else:
             amp_png = render_amplitude_frame_png(
-                tuple(selected_comps), l_min, l_max, snap_idx,
+                tuple(selected_comps), selected_l, snap_idx,
                 amp_quantity, amp_r_min, amp_r_max, amp_radial_weight,
                 amp_normalize, amp_log_y, amp_show_guide,
                 amp_coef_comp, amp_coef_radial_mode,
